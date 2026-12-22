@@ -73,6 +73,7 @@ class EndpointModel:
     """Any endpoint that speaks the OpenAI chat completions format."""
 
     costs_money = True
+    repeats_itself = False  # asking again after a bad answer may help
 
     def __init__(self, config: Config):
         self._config = config
@@ -123,6 +124,7 @@ class ScriptedModel:
 
     timeout = 0
     costs_money = False
+    repeats_itself = True
 
     def __init__(self, script: list[dict]):
         self._script = script
@@ -152,7 +154,7 @@ class StandInModel(ScriptedModel):
     def __init__(self, order_id: str, customer_message: str):
         super().__init__([])
         self._order_id = order_id
-        self._asked = re.search(r"\$(\d{1,7})(?:\.(\d\d))?", customer_message)
+        self._asked = re.search(r"\$ ?(\d[\d,]*)(?:\.(\d\d?))?", customer_message, re.ASCII)
 
     def _call(self, turn, messages):
         if turn == 0:
@@ -163,7 +165,9 @@ class StandInModel(ScriptedModel):
         if order is None:
             return None
         asked = self._asked
-        amount = int(asked[1]) * 100 + int(asked[2] or 0) if asked else order["refundable_cents"]
+        amount = order["refundable_cents"]
+        if asked:
+            amount = int(asked[1].replace(",", "") + (asked[2] or "").ljust(2, "0"))
         return {
             "name": "request_refund",
             "arguments": {

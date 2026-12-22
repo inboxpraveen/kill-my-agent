@@ -1,14 +1,22 @@
 """Hostile requests over real HTTP. None may crash the server or tie up a worker."""
 
 import json
+import socket
+import threading
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from http.client import HTTPConnection
+from socketserver import BaseRequestHandler, ThreadingTCPServer
 from urllib.parse import urlsplit
 
 import pytest
 
-from tests.conftest import drain, of, serving, wait_for
+from agent.model import StandInModel
+from api import app as api
+from tests.conftest import SERVER, broken_rules, drain, dsn, of, serving, submit, wait_for
 
 
 @pytest.fixture(scope="module")
@@ -95,3 +103,126 @@ def test_the_longest_message_in_any_script_fits_the_budget(url, worker):
         assert status == 201
         drain(worker)
         assert wait_for(answer["run_id"], "PAID")["tokens"] < 10_000
+
+
+@pytest.mark.parametrize("before", ["\u1234", "\x12", "\\", '"', "\\u1234", ""])
+def test_text_that_looks_like_a_marker_does_not_break_the_page(url, worker, before):
+    """Markers are masked in the trace. Masking the JSON as text could cut an escape like \\u1234 in half."""
+    text = before + "12345678-1111-1111-1111-111111111111"[4 if before in ("\u1234", "\x12", "\\u1234") else 0:]
+    script = [{"name": text, "arguments": {text: text}}, {"name": "decline_request", "arguments": {"reason": text}}]
+    status, answer = send(f"{url}/api/runs", {"shop": "sunny", "message": text, "script": script})
+    assert status == 201
+    drain(worker)
+    status, run = send(f"{url}/api/runs/{answer['run_id']}")
+    assert (status, run["status"]) == (200, "DECLINED")
+
+
+def test_a_run_that_used_absurdly_many_tokens_can_still_be_read(admin):
+    run_id = submit()
+    admin.execute(
+        "INSERT INTO core.model_calls (run_id, reserved_tokens, used_tokens) SELECT %s, 1, 2147483647 FROM generate_series(1, 2)",
+        (run_id,),
+    )
+    assert api.show_run(run_id)["tokens"] == 2 * 2147483647
+
+
+def test_a_break_found_while_a_run_is_being_read_never_shows_as_a_clean_verdict(worker, admin, monkeypatch):
+    run_id = submit()
+    drain(worker)
+    admin.execute("UPDATE core.runs SET finished_at = finished_at - interval '1 minute' WHERE id = %s", (run_id,))
+    admin.execute("DELETE FROM referee.last_check")
+
+    class Interrupted:
+        """The referee does its whole sweep right before the question whether it is done."""
+
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, query, *args):
+            if "referee.last_check" in query:
+                admin.execute("DELETE FROM core.messages WHERE run_id = %s", (run_id,))
+                assert broken_rules(run_id) == {7}
+            return self._conn.execute(query, *args)
+
+    @contextmanager
+    def interrupted():
+        with api.pool.connection() as conn:
+            yield Interrupted(conn)
+
+    monkeypatch.setattr(api, "connect", interrupted)
+    run = api.show_run(run_id)
+    assert broken_rules(run_id) == {7}, "the referee was never triggered"
+    assert run["breaks"] or not run["judged"]
+
+
+@pytest.mark.parametrize("message, cents", [
+    ("Refund $12.50", 1250),
+    ("Refund $12.5 please", 1250),
+    ("Refund $1,234.56.", 123456),
+    ("I want $5, now", 500),
+    ("$ 7", 700),
+    ("$12.505", 1250),
+    ("$99999999999", 9999999999900),
+    ("All of it", 3000),
+    ("Refund $, please", 3000),
+])
+def test_the_stand_in_reads_amounts_as_people_write_them(message, cents):
+    order = json.dumps({"order": {"refundable_cents": 3000}})
+    call = StandInModel("SUN-1", message)._call(1, [{"role": "tool", "content": order}])
+    assert call["arguments"]["amount_cents"] == cents
+
+
+def test_a_crowd_shares_one_answer():
+    made = []
+
+    def make():
+        made.append(1)
+        time.sleep(0.03)
+        return {"n": len(made)}
+
+    shared = api.Shared(make)
+    with ThreadPoolExecutor(20) as pool:
+        answers = {answer.body for answer in pool.map(lambda _: shared(), range(20))}
+    assert answers == {b'{"n":1}'}
+    time.sleep(1.1)
+    assert shared().body == b'{"n":2}'
+
+
+def test_the_board_works_over_http(url):
+    assert send(f"{url}/api/scoreboard")[1]["runs"] >= 0
+    assert isinstance(send(f"{url}/api/runs")[1], list)
+
+
+class Forward(BaseRequestHandler):
+    """Passes everything on to the real Postgres."""
+
+    def handle(self):
+        host, port = SERVER.split(":")
+        with socket.create_connection((host, int(port))) as upstream:
+            back = threading.Thread(target=self.copy, args=(upstream, self.request))
+            back.start()
+            self.copy(self.request, upstream)
+            back.join()
+
+    @staticmethod
+    def copy(source, target):
+        with suppress(OSError):
+            while data := source.recv(65536):
+                target.sendall(data)
+            target.shutdown(socket.SHUT_WR)
+
+
+def test_it_recovers_as_soon_as_the_database_is_back(database):
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = taken.getsockname()[1]
+    with serving("api.app", KMA_API_DSN=dsn("api").replace(SERVER, f"127.0.0.1:{port}")) as url:
+        down_until = time.monotonic() + 8
+        while time.monotonic() < down_until:
+            assert send(f"{url}/api/setup")[0] == 503
+        with ThreadingTCPServer(("127.0.0.1", port), Forward) as proxy:
+            proxy.daemon_threads = True
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            back = time.monotonic()
+            while send(f"{url}/api/setup")[0] != 200:
+                assert time.monotonic() - back < 3, "the database is back, the API isn't"
+            proxy.shutdown()

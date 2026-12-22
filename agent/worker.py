@@ -124,6 +124,9 @@ class Worker:
             with self._hold(lease) as conn:
                 budget.settle(conn, call_id, max(reserved, error.used_tokens or 0))
                 ledger.event(conn, run["id"], "model_failed", error=str(error))
+                if model.repeats_itself:
+                    ledger.escalate(conn, run["id"], "The next tool call in the script can't be used.")
+                    return True
             time.sleep(1)
             return False
         self.checkpoint(run["id"], "after_model")

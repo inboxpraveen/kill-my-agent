@@ -23,10 +23,13 @@ Once a refund is in the ledger, the model is never asked again.
 - **Other shops' data:** Postgres works out the shop from the lease. Row-level security hides the rest, even from a query with no filter.
 - **A frozen worker:** Postgres drops a transaction that sits idle for five seconds, and its locks go with it.
 - **Slow answers:** calls to the provider and the model have a deadline for the whole exchange, so a slow drip of bytes can't hold a worker.
-- **Queueing:** the refund closest to its deadline goes first.
+- **Queueing:** the refund closest to its deadline goes first. Other runs go by age, but each lost worker after the first costs a run 20 seconds in the queue.
 - **A hung model:** one worker only finishes refunds and never waits for a model.
 - **Endless crashes:** after five attempts, or 75% of the time limit, the run goes to a person.
 - **A big model bill:** tokens are capped per run, and over all runs in 24 hours.
+- **Growing forever:** the referee checks whatever changed since its last sweep, and goes through all older runs a few at a time. The work per sweep stays the same however many runs there are.
+- **A crowd:** everybody watching the scoreboard shares one answer per second.
+- **A full disk:** new runs are refused long before that.
 
 ## Who can touch what
 
@@ -39,7 +42,7 @@ the trace or see the provider's books. The referee can read everything and chang
 - **An unresolved refund can be paid, never released.** The operator can finish it with the same key. Its money stays reserved on the order, because "not found" isn't proof that a request won't still land.
 - **The operator key is one shared secret.** There are no accounts, and the trace only says "operator".
 - **Without a key, everybody is the operator, and the default passwords are public.** That is the local setup. Public mode refuses to start without a key.
-- **Limits are per address.** Somebody with many addresses can fill the queue and make others wait. Refunds already approved still go first.
+- **Limits are per address.** Somebody with many addresses can fill the queue, or in time the space for the database, and new runs are then refused. Refunds already approved are still finished.
 - **One visitor can use up the day's model tokens.** Normal runs then go to a person, while runs where the visitor is the model still work.
 - **Anyone can send another request for an order they see in a public run.** That is part of the game, and it only affects that order.
 - **Rule 6 has no second source.** The provider keeps its own books, but token use is recorded by the worker alone.

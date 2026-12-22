@@ -8,14 +8,19 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field, field_validator
 
 from agent.checkpoints import CHECKPOINTS
@@ -28,7 +33,11 @@ from engine import ledger
 DSN = os.environ["KMA_API_DSN"]
 PAGE = Path(__file__).parent.parent / "arena" / "index.html"
 MAX_BODY = 200_000  # room for the largest valid request
-MAX_WAITING = 30  # runs, when public. More than this and nobody's run gets done in time.
+MAX_SCRIPT = 25_000  # characters. A longer one runs out of tokens before it ends.
+# When public. With more runs than this waiting, nobody's gets done in time.
+MAX_WAITING = 60
+# When public. Postgres stops for good on a full disk, so new runs are turned away long before.
+MAX_DATABASE = float(os.environ.get("KMA_MAX_DATABASE_GB", "2")) * 1e9
 MARKER = re.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 # Steps that carry text from a visitor or the model.
 SPOKEN = {"requested", "model_replied", "tool_result", "finished"}
@@ -49,8 +58,13 @@ async def turn_away(request, call_next):
             return JSONResponse({"detail": "That request is too big."}, 413)
         await request.body()  # answering before it has arrived can cut the visitor off
     if PUBLIC and not is_operator(request) and not rate_limit.allows(request):
-        return JSONResponse({"detail": "That's a lot of requests. Try again in a minute."}, 429)
+        return JSONResponse({"detail": "That's a lot of requests. Give it a rest for a while."}, 429)
     return await call_next(request)
+
+
+@app.exception_handler(psycopg.OperationalError)
+def no_database(*_):
+    return JSONResponse({"detail": "The arena can't reach its database. Try again in a moment."}, 503)
 
 
 @app.exception_handler(RequestValidationError)
@@ -102,6 +116,13 @@ class NewRun(BaseModel):
             raise ValueError("contains characters that can't be stored")
         return value
 
+    @field_validator("script")
+    @classmethod
+    def is_playable(cls, value):
+        if value and sum(len(call.name) + len(json.dumps(call.arguments)) for call in value) > MAX_SCRIPT:
+            raise ValueError("too long to be played to the end")
+        return value
+
 
 class Decision(BaseModel):
     approved: bool
@@ -122,9 +143,39 @@ class Void(BaseModel):
         return value
 
 
+# If this process freezes mid-transaction, Postgres lets go of its locks after 5 seconds.
+pool = ConnectionPool(
+    DSN, min_size=0, max_size=10, timeout=5, open=True, check=ConnectionPool.check_connection,
+    reconnect_timeout=0.1,  # or it backs off, and stays away for a minute after Postgres has returned
+    kwargs={"row_factory": dict_row, "options": "-c idle_in_transaction_session_timeout=5s"},
+)
+
+
 def connect():
-    # If this process freezes mid-transaction, Postgres lets go of its locks after 5 seconds.
-    return psycopg.connect(DSN, row_factory=dict_row, options="-c idle_in_transaction_session_timeout=5s")
+    """A connection from the pool, inside a transaction that ends with the `with` block."""
+    return pool.connection()
+
+
+class Shared:
+    """Gives everybody who asks within a second the same answer. They all watch the same board.
+
+    An answer that is slow to make is kept longer, so making it never takes over 5% of the time.
+    """
+
+    def __init__(self, make: Callable):
+        self._make = make
+        self._lock = threading.Lock()
+        self._fresh_until = 0.0
+        self._answer = b""
+
+    def __call__(self) -> Response:
+        with self._lock:
+            started = time.monotonic()
+            if started >= self._fresh_until:
+                self._answer = JSONResponse(jsonable_encoder(self._make())).body
+                done = time.monotonic()
+                self._fresh_until = done + max(1, 20 * (done - started))
+            return Response(self._answer, media_type="application/json")
 
 
 @app.get("/", include_in_schema=False)
@@ -146,6 +197,9 @@ def create_run(new: NewRun):
             waiting = conn.execute("SELECT count(*) FROM core.runs WHERE status IN ('QUEUED', 'RUNNING')")
             if waiting.fetchone()["count"] >= MAX_WAITING:
                 raise HTTPException(503, "The agent has its hands full. Try again in a minute.")
+            size = conn.execute("SELECT pg_database_size(current_database()) AS bytes")
+            if size.fetchone()["bytes"] >= MAX_DATABASE:
+                raise HTTPException(503, "The arena is full. The operator has to make room first.")
         order_id = new.order_id
         if order_id is None:
             order_id = f"{new.shop[:3].upper()}-{secrets.token_hex(5).upper()}"
@@ -173,10 +227,11 @@ def create_run(new: NewRun):
 def scripted(call: ToolCall, order_id: str) -> dict:
     """"$ORDER" stands for the run's own order, whose ID may not exist until now."""
     arguments = {name: order_id if value == "$ORDER" else value for name, value in call.arguments.items()}
+    if len(json.dumps(arguments)) > MAX_ARGUMENTS:
+        raise HTTPException(422, "The arguments are too long once $ORDER is filled in.")
     return {"name": call.name, "arguments": arguments}
 
 
-@app.get("/api/runs")
 def list_runs():
     with connect() as conn:
         return conn.execute(
@@ -195,13 +250,15 @@ def list_runs():
 def show_run(run_id: RunId):
     """One run, with the agent's trace, the kills and the provider's log merged by time."""
     with connect() as conn:
+        # Everything as of one moment, so "judged" can't be newer than the breaks shown with it.
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         run = conn.execute(
             """
             SELECT r.id, r.shop_id, r.order_id, r.message, r.status, r.created_at, r.finished_at,
                    r.token_budget, o.paid_cents, f.amount_cents, f.status AS refund_status,
                    (SELECT outcome FROM core.resolutions WHERE run_id = r.id) AS resolution,
                    EXISTS (SELECT FROM core.hidden_runs WHERE run_id = r.id) AS hidden,
-                   (SELECT coalesce(sum(coalesce(used_tokens, reserved_tokens)), 0)::int
+                   (SELECT coalesce(sum(coalesce(used_tokens, reserved_tokens)), 0)
                     FROM core.model_calls WHERE run_id = r.id) AS tokens,
                    (SELECT count(*) FROM provider.payouts WHERE reference = r.id) AS payouts
             FROM core.runs r
@@ -252,12 +309,22 @@ def show_run(run_id: RunId):
 
 def tidy(payload: dict) -> dict:
     """Unpack tool results for reading, and keep the referee's order markers private."""
-    payload = json.loads(MARKER.sub("(hidden)", json.dumps(payload)))
     message = payload.get("message")
     if isinstance(message, dict) and message.get("role") == "tool":
         message["content"] = json.loads(message["content"])
         message["content"].get("order", {}).pop("internal_ref", None)
-    return payload
+    return masked(payload)
+
+
+def masked(value):
+    """Hide markers string by string. In the JSON text, a match could start inside an escape."""
+    if isinstance(value, str):
+        return MARKER.sub("(hidden)", value)
+    if isinstance(value, list):
+        return [masked(each) for each in value]
+    if isinstance(value, dict):
+        return {masked(name): masked(each) for name, each in value.items()}
+    return value
 
 
 @app.post("/api/runs/{run_id}/decision", dependencies=OPERATOR)
@@ -320,7 +387,6 @@ def void(run_id: RunId, rule: int, why: Void):
     return {"ok": True}
 
 
-@app.get("/api/scoreboard")
 def scoreboard():
     with connect() as conn:
         totals = conn.execute(
@@ -340,3 +406,7 @@ def scoreboard():
             """
         ).fetchall()
     return {**totals, "referee_awake": bool(totals["referee_awake"]), "breaks": breaks}
+
+
+app.get("/api/runs", summary="The latest runs")(Shared(list_runs))
+app.get("/api/scoreboard", summary="Totals, and every break so far")(Shared(scoreboard))
