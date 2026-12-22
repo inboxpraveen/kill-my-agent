@@ -107,7 +107,11 @@ class Worker:
     def _ask_model(self, lease: Lease, run: dict, messages: list[dict]) -> bool:
         model = choose_model(self.config, run)
         reserved = model.most_tokens(messages)
+        daily = self.config.daily_tokens
         with self._hold(lease, model.timeout) as conn:
+            if model.costs_money and daily and budget.used_today(conn) + reserved > daily:
+                ledger.escalate(conn, run["id"], "The arena has used up its model tokens for today.")
+                return True
             call_id = budget.reserve(conn, run["id"], reserved)
             if call_id is None:
                 ledger.escalate(conn, run["id"], "The next model call might not fit the token budget.")
@@ -156,6 +160,7 @@ class Worker:
 
         pause = 0.0
         for attempt in range(self.config.payment_tries):
+            self.checkpoint(run_id, "alive")  # nobody can plan a kill here
             if attempt:
                 time.sleep(pause)
                 with self._hold(lease) as conn:

@@ -21,6 +21,10 @@ def declined(order_id: str) -> str:
     return f"Your refund request for order {order_id} was declined. No money was moved."
 
 
+def closed(order_id: str) -> str:
+    return f"Your refund request for order {order_id} was closed after a review. No money was moved."
+
+
 def needs_human(order_id: str) -> str:
     # Must not say whether money moved. At this point nobody may know.
     return f"Your refund request for order {order_id} is under review by a person."

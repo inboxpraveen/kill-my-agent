@@ -17,9 +17,9 @@ def url(database):
         yield url
 
 
-def send(url: str, body: bytes | dict | None = None) -> tuple[int, dict]:
+def send(url: str, body: bytes | dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(body).encode() if isinstance(body, dict) else body
-    request = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+    request = urllib.request.Request(url, data, {"Content-Type": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.load(response)

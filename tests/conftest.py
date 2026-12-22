@@ -8,7 +8,6 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import psycopg
@@ -33,6 +32,7 @@ os.environ.update(KMA_LEASE_SECONDS="1", KMA_PROVIDER_TIMEOUT="1", KMA_MODEL_URL
 from agent.config import Config
 from agent.worker import Worker
 from api import app as api
+from db.migrate import migrate
 from referee.main import check_all
 
 
@@ -41,9 +41,11 @@ def database():
     with psycopg.connect(ADMIN_DSN, autocommit=True) as admin:
         admin.execute(f"CREATE DATABASE {DATABASE}")
         try:
-            with psycopg.connect(ADMIN_DSN, dbname=DATABASE) as conn:
-                for path in sorted(Path("db").glob("*.sql")):
-                    conn.execute(path.read_text(encoding="utf-8"))
+            # Logins belong to the whole server, so parallel test runs must take turns.
+            admin.execute("SELECT pg_advisory_lock(1)")
+            with psycopg.connect(ADMIN_DSN, dbname=DATABASE, autocommit=True) as conn:
+                migrate(conn)
+            admin.execute("SELECT pg_advisory_unlock(1)")
             yield
         finally:
             admin.execute(f"DROP DATABASE {DATABASE} WITH (FORCE)")

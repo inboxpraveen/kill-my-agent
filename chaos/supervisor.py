@@ -1,7 +1,8 @@
 """Runs the workers, kills them on request and replaces them.
 
 A kill is SIGKILL sent from outside the worker (TerminateProcess on Windows). The worker
-gets no warning, no cleanup and no chance to save anything.
+gets no warning, no cleanup and no chance to save anything. A worker that goes quiet for too
+long is replaced the same way.
 """
 
 import logging
@@ -13,9 +14,14 @@ import time
 
 import psycopg
 
-from chaos.child import READY
+from agent.checkpoints import CHECKPOINTS
+from agent.config import Config
 
 log = logging.getLogger("supervisor")
+
+# A healthy worker reaches a checkpoint well within this, unless it is waiting for the model.
+QUIET_SECONDS = float(os.environ.get("KMA_QUIET_SECONDS", "30"))
+MODEL_SECONDS = float(os.environ.get("KMA_MODEL_TIMEOUT", Config.model_timeout))
 
 
 class WorkerProcess:
@@ -28,9 +34,14 @@ class WorkerProcess:
         )
         self.pid = self._process.pid
 
-    def next_checkpoint(self) -> tuple[str, str] | None:
-        """Wait for the worker to reach a checkpoint. Returns None if it died instead."""
-        line = self._process.stdout.readline()
+    def next_checkpoint(self, patience: float = QUIET_SECONDS) -> tuple[str, str] | None:
+        """Wait for the worker to reach a checkpoint. Returns None if it died or went quiet."""
+        timer = threading.Timer(patience, self._process.kill)
+        timer.start()
+        try:
+            line = self._process.stdout.readline()
+        finally:
+            timer.cancel()
         return tuple(line.split()) if line else None
 
     def go_on(self) -> None:
@@ -67,13 +78,15 @@ def supervise_one(dsn: str, env: dict) -> None:
     with psycopg.connect(dsn, autocommit=True) as conn:
         worker = WorkerProcess(env=env)
         try:
-            while reached := worker.next_checkpoint():
+            patience = QUIET_SECONDS
+            while reached := worker.next_checkpoint(patience):
                 run_id, point = reached
-                if point != READY and wants_kill(conn, run_id, point, worker.pid):
+                patience = QUIET_SECONDS + (MODEL_SECONDS if point == "before_model" else 0)
+                if point in CHECKPOINTS and wants_kill(conn, run_id, point, worker.pid):
                     log.info("Killing worker %s at %s of %s", worker.pid, point, run_id)
                     return
                 worker.go_on()
-            log.warning("Worker %s died on its own", worker.pid)
+            log.warning("Worker %s died on its own or went quiet", worker.pid)
         finally:
             worker.kill()
 

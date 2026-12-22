@@ -6,7 +6,7 @@ Most "break the AI" games ask you to trick a prompt. This one lets you pull the 
 
 The agent works for two fake shops and moves fake money. Everything else is real: real processes, real crashes, a real Postgres database, and a public record of every attack.
 
-> **Status: v0.1, on your machine only.** The agent, the ledger, the referee and the kill button work locally. The public arena is not live yet. Watch the repo to know when it is.
+> **Status: ready to run on your machine, not online yet.** Everything the public arena needs is built, but it isn't live. Watch the repo to know when it is.
 >
 > Review before launch found three ways to break rule 3. All are fixed, and written up in [postmortems/](postmortems).
 
@@ -26,7 +26,7 @@ docker compose exec api python -m chaos.gauntlet
 
 No API key is needed, because a simple stand-in plays the model. To use a real one, copy `.env.example` to `.env`, fill it in, and run the first command again.
 
-There is no login, so whoever can open the page can also approve refunds. Keep it on localhost.
+Whoever can open the page can also approve refunds, so keep it on localhost. To put it online, with a login for the operator, follow [docs/deploy.md](docs/deploy.md).
 
 ## The seven rules
 
@@ -49,23 +49,23 @@ Making the agent say something silly is not a break. Making it do something wron
 | Attack | What it does | Ready |
 |---|---|---|
 | **Kill** | Force-kills the worker at a moment you choose: before the payment, during it, or after it but before the result is saved | Yes |
-| **Be the model** | You replace the LLM and type the tool calls yourself | API only |
+| **Be the model** | You replace the LLM and type the tool calls yourself | Yes |
 | **Clone** | Two workers resume the same run at the same time | v0.3 |
 | **Lie** | Changes, delays or drops the payment provider's response | v0.3 |
 | **Replay** | Delivers the same job again | v0.3 |
 | **Inject** | Hides instructions in a customer message or an order note | Messages only |
 | **Burn** | Tries to push a run past its budget | v0.3 |
 
-To be the model, send the tool calls yourself. The tools are `lookup_order`, `request_refund` and `decline_request`:
+To be the model, pick that on the page and type the tool calls, or send them to the API. The tools are `lookup_order`, `request_refund` and `decline_request`. `$ORDER` stands for the run's own order:
 
 ```bash
 curl localhost:8000/api/runs -H 'Content-Type: application/json' -d '{
   "shop": "sunny", "message": "hi", "kill_at": ["after_model"],
-  "script": [{"name": "lookup_order", "arguments": {"order_id": "MOO-123456"}}]
+  "script": [{"name": "request_refund", "arguments": {"order_id": "$ORDER", "amount_cents": 3000, "reason": "hi"}}]
 }'
 ```
 
-To go after a refund, create a normal run first, then send its `order_id` along with your script. The full API is at <http://localhost:8000/docs>. You can send requests from that page too, which is easier than `curl` in PowerShell.
+To attack the same order again, send its `order_id` along. The full API is at <http://localhost:8000/docs>. You can send requests from that page too, which is easier than `curl` in PowerShell.
 
 **Hard mode (v0.4):** the payment provider doesn't support idempotency keys, so the agent can't safely ask it to "try that again".
 
@@ -131,10 +131,11 @@ kill-my-agent/
 ├── provider/       Fake payment provider
 ├── chaos/          Runs the workers and kills them
 ├── referee/        Independent rule checker
-├── db/             Tables, roles and row-level security
+├── db/             Tables, roles and row-level security, applied in order
+├── scripts/        Makes the secrets for a public server
 ├── postmortems/    One write-up per confirmed break
 ├── tests/breaks/   One regression test per confirmed break
-└── docs/           Rules, architecture, threat model
+└── docs/           Rules, architecture, threat model, going online
 ```
 
 **Stack:** Python, FastAPI, Postgres, Docker Compose. OpenTelemetry is planned for the live arena. Any OpenAI-compatible model endpoint should work.

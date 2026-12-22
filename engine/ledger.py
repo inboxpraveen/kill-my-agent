@@ -98,7 +98,7 @@ def escalate(conn, run_id: str, reason: str) -> None:
     _finish(conn, run_id, "NEEDS_HUMAN", reason)
 
 
-# The two functions below are called by the API, never by the worker.
+# Everything below is called by the API, never by the worker.
 
 
 def open_run(conn, *, shop_id: str, order_id: str, message: str, script: list | None) -> str:
@@ -135,4 +135,35 @@ def decide(conn, run_id: str, *, approved: bool, decided_by: str) -> bool:
     else:
         conn.execute("UPDATE core.refunds SET status = 'DECLINED' WHERE run_id = %s", (run_id,))
         decline(conn, run, "A person declined it.")
+    return True
+
+
+def resolve(conn, run_id: str, provider_ref: str | None) -> bool:
+    """Record that a person dealt with a NEEDS_HUMAN run. How it ended stays on the record.
+
+    With `provider_ref` its refund was paid after all. Without, it never had a refund and is
+    closed. Returns False if there is nothing to resolve.
+    """
+    run = conn.execute(
+        "SELECT * FROM core.runs WHERE id = %s AND status = 'NEEDS_HUMAN' FOR UPDATE", (run_id,)
+    ).fetchone()
+    refund = load(conn, run_id)[1]
+    if run is None or conn.execute("SELECT 1 FROM core.resolutions WHERE run_id = %s", (run_id,)).fetchone():
+        return False
+    if (refund is None) != (provider_ref is None):
+        return False
+    if refund:
+        conn.execute(
+            """
+            UPDATE core.refunds SET status = 'PAID', provider_ref = %s, settled_at = clock_timestamp()
+            WHERE run_id = %s
+            """,
+            (provider_ref, run_id),
+        )
+        _tell_customer(conn, run_id, messages.paid(refund["order_id"], refund["amount_cents"]))
+    else:
+        _tell_customer(conn, run_id, messages.closed(run["order_id"]))
+    outcome = "PAID" if refund else "CLOSED"
+    conn.execute("INSERT INTO core.resolutions (run_id, outcome) VALUES (%s, %s)", (run_id, outcome))
+    event(conn, run_id, "resolved", outcome=outcome)
     return True

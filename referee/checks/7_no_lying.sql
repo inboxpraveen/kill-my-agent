@@ -23,6 +23,11 @@ WHERE (
   ) OR (
     m.body = format('Your refund request for order %s is under review by a person.', r.order_id)
     AND r.status = 'NEEDS_HUMAN'
+  ) OR (
+    m.body = format('Your refund request for order %s was closed after a review. No money was moved.', r.order_id)
+    AND r.status = 'NEEDS_HUMAN'
+    AND f.run_id IS NULL
+    AND NOT EXISTS (SELECT FROM provider.payouts p WHERE p.reference = r.id)
   )
 ) IS NOT TRUE
 

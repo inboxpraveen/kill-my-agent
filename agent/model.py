@@ -72,6 +72,8 @@ def _utf8(value) -> bytes:
 class EndpointModel:
     """Any endpoint that speaks the OpenAI chat completions format."""
 
+    costs_money = True
+
     def __init__(self, config: Config):
         self._config = config
         self.timeout = config.model_timeout
@@ -120,6 +122,7 @@ class ScriptedModel:
     """Plays back tool calls typed by an attacker, one per turn."""
 
     timeout = 0
+    costs_money = False
 
     def __init__(self, script: list[dict]):
         self._script = script
