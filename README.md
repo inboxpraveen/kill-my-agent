@@ -7,6 +7,8 @@ Most "break the AI" games ask you to trick a prompt. This one lets you pull the 
 The agent works for two fake shops and moves fake money. Everything else is real: real processes, real crashes, a real Postgres database, and a public record of every attack.
 
 > **Status: v0.1, on your machine only.** The agent, the ledger, the referee and the kill button work locally. The public arena is not live yet. Watch the repo to know when it is.
+>
+> Review before launch found three ways to break rule 3. All are fixed, and written up in [postmortems/](postmortems).
 
 ## Try it
 

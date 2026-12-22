@@ -2,6 +2,7 @@
 
 import json
 import socket
+import time
 from collections.abc import Callable
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from threading import Timer
@@ -30,6 +31,7 @@ def call(
     Redirects aren't followed, since the headers may hold a key. `on_sent` runs once the
     request is on the wire, before any answer is read.
     """
+    deadline = time.monotonic() + timeout
     connection = timer = None
     try:
         parts = urlsplit(url)
@@ -37,7 +39,7 @@ def call(
         connection = connection_type(parts.hostname, parts.port, timeout=timeout)
         connection.connect()
         # The socket's own timeout restarts with every byte, so a slow drip never hits it.
-        timer = Timer(timeout, _hang_up, [connection.sock])
+        timer = Timer(max(0, deadline - time.monotonic()), _hang_up, [connection.sock])
         timer.daemon = True
         timer.start()
         target = parts.path + (f"?{parts.query}" if parts.query else "")
