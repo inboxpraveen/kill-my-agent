@@ -132,6 +132,20 @@ def test_a_real_endpoint_can_drive_the_agent(provider):
     assert requests[0]["model"] == "test-model" and requests[0]["max_tokens"] == 1000
 
 
+def test_a_model_that_answers_in_words_gets_one_reminder(provider):
+    requests = []
+
+    def answer(_, body):
+        requests.append(body["messages"])
+        if len(requests) == 1:
+            return 200, '{"choices": [{"message": {"content": "Sure, I will look into it!"}}]}'
+        return completion(("decline_request", {"reason": "It makes no sense."}))
+
+    with fake_server(answer) as url:
+        assert run_with(model_url=url)["status"] == "DECLINED"
+    assert [m["role"] for m in requests[1]] == ["system", "user", "assistant", "user"]
+
+
 def test_the_model_key_never_reaches_the_trace(provider):
     with fake_server(lambda *_: (500, "oops")) as url:
         for key in ("sk-SECRET\u201d", "sk-SECRET\r", "sk-SECRET"):

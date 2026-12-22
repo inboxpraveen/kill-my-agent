@@ -16,7 +16,7 @@ from psycopg.rows import dict_row
 from agent.config import Config
 from agent.model import ModelError, choose_model
 from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
-from agent.prompts import SYSTEM
+from agent.prompts import REMINDER, SYSTEM
 from agent.tools import run_tool
 from engine import budget, ledger
 from engine.lease import Lease, LeaseLost, claim
@@ -91,17 +91,18 @@ class Worker:
             answered = len(history) - last_reply - 1
             if answered < len(calls):
                 return self._use_tool(lease, run, calls[answered])
-            if not calls:
+            if sum(m["role"] == "assistant" and not m.get("tool_calls") for m in history) > 1:
                 with self._hold(lease) as conn:
                     ledger.escalate(conn, run["id"], "The model stopped without deciding.")
                 return True
 
         system = SYSTEM.format(shop_name=shop["name"], order_id=run["order_id"])
-        return self._ask_model(lease, run, [
-            {"role": "system", "content": system},
-            {"role": "user", "content": run["message"]},
-            *history,
-        ])
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": run["message"]}]
+        for message in history:
+            messages.append(message)
+            if message["role"] == "assistant" and not message.get("tool_calls"):
+                messages.append({"role": "user", "content": REMINDER})
+        return self._ask_model(lease, run, messages)
 
     def _ask_model(self, lease: Lease, run: dict, messages: list[dict]) -> bool:
         model = choose_model(self.config, run)

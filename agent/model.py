@@ -154,8 +154,10 @@ class StandInModel(ScriptedModel):
     def _call(self, turn, messages):
         if turn == 0:
             return {"name": "lookup_order", "arguments": {"order_id": self._order_id}}
+        if turn > 1:
+            return None
         order = json.loads(messages[-1]["content"]).get("order")
-        if turn > 1 or order is None:
+        if order is None:
             return None
         asked = self._asked
         amount = int(asked[1]) * 100 + int(asked[2] or 0) if asked else order["refundable_cents"]
