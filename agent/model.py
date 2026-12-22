@@ -5,10 +5,9 @@ All three return a `Reply`, and whatever is in it is treated as hostile.
 
 import json
 import re
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 
+from agent import http
 from agent.config import Config
 from agent.prompts import TOOLS
 
@@ -91,23 +90,24 @@ class EndpointModel:
         return len(self._body(messages)) + self._config.model_max_tokens
 
     def reply(self, messages: list[dict]) -> Reply:
-        request = urllib.request.Request(
-            self._config.model_url.rstrip("/") + "/chat/completions",
-            data=self._body(messages),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._config.model_key}",
-            },
-        )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                answer = json.load(response)
+            status, answer = http.call(
+                "POST", self._config.model_url.rstrip("/") + "/chat/completions", self.timeout,
+                body=self._body(messages),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self._config.model_key}",
+                },
+            )
+        except http.NoAnswer as error:
+            raise ModelError(f"No answer ({error})") from error
+        if status != 200:
+            raise ModelError(f"The endpoint answered HTTP {status}")
+        try:
             message = answer["choices"][0]["message"]
             used = (answer.get("usage") or {}).get("total_tokens")
-        except urllib.error.HTTPError as error:
-            raise ModelError(f"The endpoint answered HTTP {error.code}") from error
-        except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
-            raise ModelError(f"No usable answer ({type(error).__name__})") from error
+        except (LookupError, TypeError, AttributeError) as error:
+            raise ModelError(f"Unexpected answer ({type(error).__name__})") from error
         used = min(used, MAX_INT) if type(used) is int and used >= 0 else None
         try:
             return Reply(clean(message), used)

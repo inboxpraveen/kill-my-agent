@@ -97,7 +97,8 @@ class Decision(BaseModel):
 
 
 def connect():
-    return psycopg.connect(DSN, row_factory=dict_row)
+    # If this process freezes mid-transaction, Postgres lets go of its locks after 5 seconds.
+    return psycopg.connect(DSN, row_factory=dict_row, options="-c idle_in_transaction_session_timeout=5s")
 
 
 @app.get("/", include_in_schema=False)

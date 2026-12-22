@@ -163,7 +163,9 @@ BEGIN
     RAISE EXCEPTION 'lease % on run % is gone', p_epoch, p_run USING ERRCODE = 'KMA01';
   END IF;
   PERFORM set_config('app.run_id', p_run, true),
-          set_config('app.lease_epoch', p_epoch::text, true);
+          set_config('app.lease_epoch', p_epoch::text, true),
+          -- A worker that freezes here would keep the run locked, lease or no lease.
+          set_config('idle_in_transaction_session_timeout', '5s', true);
 END $$;
 
 -- Lets the worker lock an order without being able to change it.

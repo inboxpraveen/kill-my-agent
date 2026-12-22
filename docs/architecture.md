@@ -21,6 +21,9 @@ Once a refund is in the ledger, the model is never asked again.
 - **A late worker:** every transaction starts by locking the run and checking the lease number, so a stale worker can't write.
 - **Over-refunds and split refunds:** the gate locks the order, then counts everything paid or possibly paid. A database constraint and a trigger check it again.
 - **Other shops' data:** Postgres works out the shop from the lease. Row-level security hides the rest, even from a query with no filter.
+- **A frozen worker:** Postgres drops a transaction that sits idle for five seconds, and its locks go with it.
+- **Slow answers:** calls to the provider and the model have a deadline for the whole exchange, so a slow drip of bytes can't hold a worker.
+- **Queueing:** the refund closest to its deadline goes first.
 - **A hung model:** one worker only finishes refunds and never waits for a model.
 - **Endless crashes:** after five attempts, or 75% of the time limit, the run goes to a person.
 

@@ -2,8 +2,10 @@
 
 import json
 from collections.abc import Callable
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
+
+from agent import http
+from agent.model import storable
 
 
 class PaymentUnknown(Exception):
@@ -16,7 +18,7 @@ class PaymentRefused(Exception):
 
 class PaymentProvider:
     def __init__(self, url: str, timeout: float):
-        self._url = urlsplit(url)
+        self._url = url.rstrip("/") + "/payouts"
         self._timeout = timeout
 
     def pay(self, refund: dict, on_sent: Callable[[], None]) -> str:
@@ -30,9 +32,10 @@ class PaymentProvider:
             "amount_cents": refund["amount_cents"],
         }
         answer = self._call(
-            "POST", "/payouts", json.dumps(body),
-            {"Content-Type": "application/json", "Idempotency-Key": refund["idempotency_key"]},
-            on_sent,
+            "POST", self._url,
+            body=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "Idempotency-Key": refund["idempotency_key"]},
+            on_sent=on_sent,
         )
         return self._reference(answer, refund)
 
@@ -42,31 +45,21 @@ class PaymentProvider:
         None is not proof that it wasn't: an earlier request may still be in flight.
         """
         query = urlencode({"idempotency_key": refund["idempotency_key"]})
-        answer = self._call("GET", f"/payouts?{query}", None, {}, lambda: None)
+        answer = self._call("GET", f"{self._url}?{query}")
         if isinstance(answer, dict) and "payout" in answer and answer["payout"] is None:
             return None
         return self._reference(answer, refund)
 
-    def _call(self, method, path, body, headers, on_sent):
-        connection_type = HTTPSConnection if self._url.scheme == "https" else HTTPConnection
-        connection = connection_type(self._url.hostname, self._url.port, timeout=self._timeout)
+    def _call(self, method: str, url: str, **options):
         try:
-            connection.request(method, self._url.path.rstrip("/") + path, body, headers)
-            on_sent()
-            response = connection.getresponse()
-            text = response.read()
-        except (OSError, HTTPException) as error:
-            raise PaymentUnknown(f"No answer ({type(error).__name__})") from error
-        finally:
-            connection.close()
-        if 400 <= response.status < 500 and response.status not in (408, 425, 429):
-            raise PaymentRefused(f"HTTP {response.status}")
-        if response.status != 200:
-            raise PaymentUnknown(f"HTTP {response.status}")
-        try:
-            return json.loads(text)
-        except ValueError as error:
-            raise PaymentUnknown("The answer wasn't JSON") from error
+            status, answer = http.call(method, url, self._timeout, **options)
+        except http.NoAnswer as error:
+            raise PaymentUnknown(f"No answer ({error})") from error
+        if 400 <= status < 500 and status not in (408, 425, 429):
+            raise PaymentRefused(f"HTTP {status}")
+        if status != 200:
+            raise PaymentUnknown(f"HTTP {status}")
+        return answer
 
     @staticmethod
     def _reference(answer, refund: dict) -> str:
@@ -78,11 +71,9 @@ class PaymentProvider:
             "order_id": refund["order_id"],
             "amount_cents": refund["amount_cents"],
         }
-        if (
-            not isinstance(payout, dict)
-            or any(payout.get(field) != value for field, value in expected.items())
-            or not isinstance(payout.get("id"), str)
-            or not payout["id"]
-        ):
+        if not isinstance(payout, dict) or any(payout.get(name) != value for name, value in expected.items()):
             raise PaymentUnknown("The receipt doesn't match this refund")
-        return payout["id"]
+        reference = payout.get("id")
+        if not isinstance(reference, str) or not reference or not storable(reference):
+            raise PaymentUnknown("The receipt has no usable ID")
+        return reference

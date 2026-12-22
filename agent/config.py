@@ -10,6 +10,7 @@ class Config:
     provider_url: str
     lease_seconds: float = 5
     provider_timeout: float = 5
+    payment_tries: int = 6
     # Skip runs that still need the model, so a hung model can't hold up a payment.
     refunds_only: bool = False
     # Leave the URL empty to use the built-in stand-in, which needs no API key.

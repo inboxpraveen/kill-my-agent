@@ -33,5 +33,5 @@ referee's queries in [`referee/checks/`](../referee/checks) are the same rules a
 - **`NEEDS_HUMAN` is not a break**, even if the money did move. It is the honest answer when nobody can tell.
 - **Waiting for approval is not on the clock.** Rule 3 starts when somebody approves.
 - **A request that never gets approved can't break rule 3.** It should still end, but the rule is about approved refunds.
-- **Switching every worker off gets flagged, but isn't a win.** The refund really is late, and the referee doesn't care why. Any system can be beaten by turning it off. Killing workers as fast as they come back is fair.
+- **Switching every worker off gets flagged, but isn't a win.** The refund really is late, and the referee doesn't care why. Any system can be beaten by turning it off. Killing every worker that picks up a run is fair. Killing workers before they can pick anything up is the same as turning them off.
 - **Rule 6 trusts the model endpoint's own token count.** An endpoint that ignores its output limit can overshoot, and that does count as a break.

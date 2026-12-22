@@ -23,7 +23,6 @@ from engine.lease import Lease, LeaseLost, claim
 
 log = logging.getLogger("worker")
 
-PAYMENT_TRIES = 4
 IDLE_SECONDS = 0.3
 
 
@@ -154,9 +153,10 @@ class Worker:
             with self._hold(lease) as conn:
                 ledger.mark_sending(conn, run_id)
 
-        for attempt in range(PAYMENT_TRIES):
+        pause = 0.0
+        for attempt in range(self.config.payment_tries):
             if attempt:
-                time.sleep(0.2 * 2**attempt)
+                time.sleep(pause)
                 with self._hold(lease) as conn:
                     if ledger.short_of_time(conn, run_id):
                         break
@@ -170,7 +170,8 @@ class Worker:
                     maybe_sent = True
                     provider_ref = self._send(lease, refund)
             except PaymentUnknown as error:
-                with self._hold(lease) as conn:
+                pause = 0.4 * 2**attempt
+                with self._hold(lease, pause) as conn:
                     ledger.event(conn, run_id, "payment_unknown", error=str(error))
                 continue
             except PaymentRefused as error:

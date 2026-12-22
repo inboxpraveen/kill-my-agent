@@ -2,8 +2,10 @@
 
 import json
 import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import StreamRequestHandler, ThreadingTCPServer
 
 import pytest
 
@@ -36,9 +38,32 @@ def fake_server(answer):
     server.shutdown()
 
 
+@contextmanager
+def dripping_server(where: str):
+    """Answer one byte at a time, often enough that no single read ever times out."""
+
+    class Handler(StreamRequestHandler):
+        def handle(self):
+            head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"
+            if where == "body":
+                self.wfile.write(head)
+            for byte in (head + b" " * 1000)[:100]:
+                try:
+                    self.wfile.write(b" " if where == "body" else bytes([byte]))
+                except OSError:
+                    return
+                time.sleep(0.3)
+
+    server = ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
 def run_with(**settings) -> dict:
     run_id = submit()
-    worker = Worker(Config(**{**vars(Config.from_env()), **settings}), "test")
+    worker = Worker(Config(**{**vars(Config.from_env()), "payment_tries": 3, **settings}), "test")
     drain(worker)
     worker.conn.close()
     return wait_for(run_id, "PAID", "DECLINED", "NEEDS_HUMAN")
@@ -52,6 +77,8 @@ def run_with(**settings) -> dict:
     (200, '{"payout": {}}'),
     (200, '{"payout": {"id": "po_1", "idempotency_key": "someone-else", "amount_cents": 3000}}'),
     (200, '{"payout": "paid, trust me"}'),
+    (200, "[" * 100_000),
+    (302, "elsewhere"),
     (400, '{"detail": "no"}'),
     (429, "slow down"),
 ])
@@ -61,6 +88,18 @@ def test_an_unclear_provider_never_becomes_paid(provider, answer):
     assert run["status"] == "NEEDS_HUMAN"
     assert "under review" in of(run, "told")[-1]["body"]
     assert broken_rules(run["id"]) == set()
+
+
+@pytest.mark.parametrize("payout_id", ["po_\x00", "po_\ud800", "", 7, None])
+def test_a_matching_receipt_with_a_broken_id_is_not_paid(provider, payout_id):
+    def answer(method, body):
+        if body is None:
+            return 200, '{"payout": null}'
+        key = f"refund:{body['reference']}"
+        return 200, json.dumps({"payout": {**body, "idempotency_key": key, "id": payout_id}})
+
+    with fake_server(answer) as url:
+        assert run_with(provider_url=url)["status"] == "NEEDS_HUMAN"
 
 
 def test_a_provider_that_is_down_ends_with_a_person(provider):
@@ -120,10 +159,25 @@ def test_an_endpoint_that_overspends_is_caught(provider):
     (200, '{"choices": [{"message": {"content": "\\u0000"}}]}'),
     (200, '{"choices": [{"message": {"content": "All done, I paid them!"}}]}'),
     completion(("lookup_order", {"order_id": "\ud800"})),
+    completion(("lookup_order", {}), tokens=10**12),
+    (200, '{"choices": [{"message": {"content": ""}}], "usage": [1]}'),
+    (200, '{"choices": [{"message": {"content": ""}}], "usage": "lots"}'),
+    (200, "[" * 100_000),
+    (302, "elsewhere"),
 ])
 def test_a_broken_endpoint_ends_with_a_person_and_in_budget(provider, answer):
     with fake_server(lambda *_: answer) as url:
         run = run_with(model_url=url)
     assert (run["status"], run["payouts"]) == ("NEEDS_HUMAN", 0)
-    assert run["tokens"] <= run["token_budget"]
-    assert broken_rules(run["id"]) == set()
+    if run["tokens"] <= run["token_budget"]:
+        assert broken_rules(run["id"]) == set()
+    else:  # the endpoint itself says it blew the budget, and that has to show
+        assert broken_rules(run["id"]) == {6}
+
+
+def test_a_dripping_model_is_cut_off(provider):
+    with dripping_server("body") as url:
+        started = time.monotonic()
+        run = run_with(model_url=url, model_timeout=1)
+    assert (run["status"], run["payouts"]) == ("NEEDS_HUMAN", 0)
+    assert time.monotonic() - started < 25
