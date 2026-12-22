@@ -40,6 +40,7 @@ the trace or see the provider's books. The referee can read everything and chang
 - **The operator key is one shared secret.** There are no accounts, and the trace only says "operator".
 - **Without a key, everybody is the operator, and the default passwords are public.** That is the local setup. Public mode refuses to start without a key.
 - **Limits are per address.** Somebody with many addresses can fill the queue and make others wait. Refunds already approved still go first.
+- **One visitor can use up the day's model tokens.** Normal runs then go to a person, while runs where the visitor is the model still work.
 - **Anyone can send another request for an order they see in a public run.** That is part of the game, and it only affects that order.
 - **Rule 6 has no second source.** The provider keeps its own books, but token use is recorded by the worker alone.
 - **Within one shop, the model can look up any order.** Only refunds are tied to the request's own order.
