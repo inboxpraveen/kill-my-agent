@@ -6,6 +6,10 @@ Most "break the AI" games ask you to trick a prompt. This one lets you pull the 
 
 The agent works for two fake shops and moves fake money. Everything else is real: real processes, real crashes, a real Postgres database, and a public record of every attack.
 
+![The worker is killed twice right after paying. Another one takes over each time, and the customer is paid once.](docs/kill.gif)
+
+*Killed twice, right after the money moved. Paid once. Shown at four times the real speed.*
+
 > **Status: ready to run on your machine, not online yet.** Everything the public arena needs is built, but it isn't live. Watch the repo to know when it is.
 >
 > Review before launch found three ways to break rule 3. All are fixed, and written up in [postmortems/](postmortems).

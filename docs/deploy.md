@@ -1,6 +1,6 @@
 # Putting the arena online
 
-One small server is enough: 2 CPUs and 4 GB of memory, with Docker installed. You also need a domain whose DNS record points at it. Open ports 80 and 443, and SSH for yourself. Nothing else.
+One small server is enough: 1 CPU and 2 GB of memory, with Docker installed. You also need a domain whose DNS record points at it. Open ports 80 and 443, and SSH for yourself. Nothing else.
 
 ```bash
 git clone https://github.com/inboxpraveen/kill-my-agent && cd kill-my-agent
