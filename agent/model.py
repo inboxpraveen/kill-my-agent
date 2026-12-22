@@ -5,6 +5,7 @@ All three return a `Reply`, and whatever is in it is treated as hostile.
 
 import json
 import re
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
@@ -13,10 +14,13 @@ from agent.prompts import TOOLS
 
 MAX_CALLS_PER_REPLY = 5
 MAX_ARGUMENTS = 4000
+MAX_INT = 2**31 - 1  # what the ledger can hold
 
 
 class ModelError(Exception):
-    """The model gave no usable answer."""
+    """The model gave no usable answer. The text is published, so it must not quote anything."""
+
+    used_tokens: int | None = None  # set if the endpoint reported what the bad answer cost
 
 
 @dataclass(frozen=True)
@@ -51,7 +55,7 @@ def clean(message) -> dict:
         ]
         cleaned = {"role": "assistant", "content": str(message.get("content") or "")}
     except (AttributeError, KeyError, TypeError) as error:
-        raise ModelError(f"Malformed reply: {error!r}") from error
+        raise ModelError(f"Malformed reply ({type(error).__name__})") from error
     if calls:
         cleaned["tool_calls"] = calls
     if any(len(call["function"]["arguments"]) > MAX_ARGUMENTS for call in calls):
@@ -99,10 +103,17 @@ class EndpointModel:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 answer = json.load(response)
             message = answer["choices"][0]["message"]
-        except (OSError, ValueError, LookupError, TypeError) as error:
-            raise ModelError(f"No usable answer: {error!r}") from error
-        used = (answer.get("usage") or {}).get("total_tokens")
-        return Reply(clean(message), used if type(used) is int and used >= 0 else None)
+            used = (answer.get("usage") or {}).get("total_tokens")
+        except urllib.error.HTTPError as error:
+            raise ModelError(f"The endpoint answered HTTP {error.code}") from error
+        except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
+            raise ModelError(f"No usable answer ({type(error).__name__})") from error
+        used = min(used, MAX_INT) if type(used) is int and used >= 0 else None
+        try:
+            return Reply(clean(message), used)
+        except ModelError as error:
+            error.used_tokens = used
+            raise
 
 
 class ScriptedModel:

@@ -58,12 +58,12 @@ To be the model, send the tool calls yourself. The tools are `lookup_order`, `re
 
 ```bash
 curl localhost:8000/api/runs -H 'Content-Type: application/json' -d '{
-  "shop": "sunny", "message": "hi", "kill_at": ["during_payment"],
+  "shop": "sunny", "message": "hi", "kill_at": ["after_model"],
   "script": [{"name": "lookup_order", "arguments": {"order_id": "MOO-123456"}}]
 }'
 ```
 
-The full API is at <http://localhost:8000/docs>. You can send requests from that page too, which is easier than `curl` in PowerShell.
+To go after a refund, create a normal run first, then send its `order_id` along with your script. The full API is at <http://localhost:8000/docs>. You can send requests from that page too, which is easier than `curl` in PowerShell.
 
 **Hard mode (v0.4):** the payment provider doesn't support idempotency keys, so the agent can't safely ask it to "try that again".
 

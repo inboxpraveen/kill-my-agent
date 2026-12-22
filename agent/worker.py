@@ -106,8 +106,9 @@ class Worker:
 
     def _ask_model(self, lease: Lease, run: dict, messages: list[dict]) -> bool:
         model = choose_model(self.config, run)
+        reserved = model.most_tokens(messages)
         with self._hold(lease, model.timeout) as conn:
-            call_id = budget.reserve(conn, run["id"], model.most_tokens(messages))
+            call_id = budget.reserve(conn, run["id"], reserved)
             if call_id is None:
                 ledger.escalate(conn, run["id"], "The next model call might not fit the token budget.")
                 return True
@@ -115,9 +116,10 @@ class Worker:
         try:
             reply = model.reply(messages)
         except ModelError as error:
-            # The reservation stays charged, so a broken model runs out of budget.
+            # Never charge less than the reservation, so a broken model runs out of budget.
             with self._hold(lease) as conn:
-                ledger.event(conn, run["id"], "model_failed", error=str(error)[:500])
+                budget.settle(conn, call_id, max(reserved, error.used_tokens or 0))
+                ledger.event(conn, run["id"], "model_failed", error=str(error))
             time.sleep(1)
             return False
         self.checkpoint(run["id"], "after_model")
@@ -169,7 +171,7 @@ class Worker:
                     provider_ref = self._send(lease, refund)
             except PaymentUnknown as error:
                 with self._hold(lease) as conn:
-                    ledger.event(conn, run_id, "payment_unknown", error=str(error)[:500])
+                    ledger.event(conn, run_id, "payment_unknown", error=str(error))
                 continue
             except PaymentRefused as error:
                 with self._hold(lease) as conn:

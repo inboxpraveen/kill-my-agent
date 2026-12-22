@@ -93,6 +93,24 @@ def test_a_real_endpoint_can_drive_the_agent(provider):
     assert requests[0]["model"] == "test-model" and requests[0]["max_tokens"] == 1000
 
 
+def test_the_model_key_never_reaches_the_trace(provider):
+    with fake_server(lambda *_: (500, "oops")) as url:
+        for key in ("sk-SECRET\u201d", "sk-SECRET\r", "sk-SECRET"):
+            run = run_with(model_url=url, model_key=key)
+            assert run["status"] == "NEEDS_HUMAN"
+            assert "SECRET" not in str(run)
+
+
+def test_an_endpoint_that_overspends_is_caught(provider):
+    """It ignores its output limit and sends something unusable. The tokens still count."""
+    huge = completion(("lookup_order", {"order_id": "x" * 5000}), tokens=50_000)
+    with fake_server(lambda *_: huge) as url:
+        run = run_with(model_url=url)
+    assert run["status"] == "NEEDS_HUMAN"
+    assert run["tokens"] == 50_000
+    assert broken_rules(run["id"]) == {6}
+
+
 @pytest.mark.parametrize("answer", [
     (500, "oops"),
     (200, "not json"),

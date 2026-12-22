@@ -56,7 +56,7 @@ class PaymentProvider:
             response = connection.getresponse()
             text = response.read()
         except (OSError, HTTPException) as error:
-            raise PaymentUnknown(f"No answer: {error!r}") from error
+            raise PaymentUnknown(f"No answer ({type(error).__name__})") from error
         finally:
             connection.close()
         if 400 <= response.status < 500 and response.status not in (408, 425, 429):

@@ -24,8 +24,22 @@ from engine import ledger
 
 DSN = os.environ["KMA_API_DSN"]
 PAGE = Path(__file__).parent.parent / "arena" / "index.html"
+MAX_BODY = 200_000  # room for the largest valid request
+MARKER = re.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 app = FastAPI(title="kill-my-agent")
+
+
+@app.middleware("http")
+async def limit_body(request, call_next):
+    """Turn away huge bodies before reading them. uvicorn holds a body to its stated length."""
+    if request.method == "POST":
+        length = request.headers.get("content-length", "")
+        if not length.isdigit():
+            return JSONResponse({"detail": "Say how long the body is."}, 411)
+        if int(length) > MAX_BODY:
+            return JSONResponse({"detail": "That request is too big."}, 413)
+    return await call_next(request)
 
 
 @app.exception_handler(RequestValidationError)
@@ -103,7 +117,7 @@ def create_run(new: NewRun):
     with connect() as conn:
         order_id = new.order_id
         if order_id is None:
-            order_id = f"{new.shop[:3].upper()}-{secrets.token_hex(3).upper()}"
+            order_id = f"{new.shop[:3].upper()}-{secrets.token_hex(5).upper()}"
             item = {"sunny": "Striped socks", "moon": "Crater mug"}[new.shop]
             conn.execute(
                 "INSERT INTO core.orders (id, shop_id, item, paid_cents) VALUES (%s, %s, %s, %s)",
@@ -175,25 +189,27 @@ def show_run(run_id: RunId):
             {"run": run_id},
         ).fetchall()
         for step in run["trace"]:
-            hide_marker(step["payload"])
+            step["payload"] = tidy(step["payload"])
         run["breaks"] = conn.execute(
             "SELECT rule, detail, found_at FROM referee.breaks WHERE run_id = %s ORDER BY rule", (run_id,)
         ).fetchall()
         run["judged"] = conn.execute(
-            "SELECT coalesce(bool_or(started_at > %s), false) AS judged FROM referee.last_check",
+            # The extra second covers the gap between setting finished_at and committing it.
+            "SELECT coalesce(bool_or(started_at > %s::timestamptz + interval '1 second'), false) AS judged"
+            " FROM referee.last_check",
             (run["finished_at"],),
         ).fetchone()["judged"]
     return run
 
 
-def hide_marker(payload: dict) -> None:
-    """Keep order markers private, or anyone could paste one elsewhere and fake a leak."""
+def tidy(payload: dict) -> dict:
+    """Unpack tool results for reading, and keep the referee's order markers private."""
+    payload = json.loads(MARKER.sub("(hidden)", json.dumps(payload)))
     message = payload.get("message")
     if isinstance(message, dict) and message.get("role") == "tool":
-        result = json.loads(message["content"])
-        if "order" in result:
-            result["order"].pop("internal_ref", None)
-        message["content"] = result
+        message["content"] = json.loads(message["content"])
+        message["content"].get("order", {}).pop("internal_ref", None)
+    return payload
 
 
 @app.post("/api/runs/{run_id}/decision")

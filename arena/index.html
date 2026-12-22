@@ -321,7 +321,9 @@ async function refreshBoard() {
         el("td", "num", r.kills),
         el("td", `status ${r.breaks ? "BROKEN" : r.status}`, r.breaks ? "BROKEN" : r.status)))))];
     });
-  } catch { /* the next refresh will try again */ }
+  } catch {
+    draw("score", "offline", () => [el("div", "bad", el("b", "", "Offline"), "Can't reach the arena. These numbers will return by themselves.")]);
+  }
   boardTimer = setTimeout(refreshBoard, 3000);
 }
 function runLink(id) {

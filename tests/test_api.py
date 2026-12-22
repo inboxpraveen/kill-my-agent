@@ -22,6 +22,8 @@ def send(url: str, body: bytes | dict | None = None) -> tuple[int, dict]:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
+        if error.code == 413:  # the server hangs up without reading the rest
+            return error.code, {}
         return error.code, json.loads(error.read())
 
 
@@ -57,6 +59,17 @@ def test_bad_requests_are_refused(url, body):
     status, answer = send(f"{url}/api/runs", body)
     assert status in (400, 422)
     assert answer["detail"]
+
+
+def test_huge_bodies_are_refused_unread(url):
+    status, _ = send(f"{url}/api/runs", b'{"shop": "sunny", "message": "' + b"x" * 5_000_000 + b'"}')
+    assert status == 413
+
+
+@pytest.mark.parametrize("body", [b'{"approved": NaN}', b'{"approved": "\ud800"}', b"{}"])
+def test_bad_decisions_are_refused(url, body):
+    run_id = send(f"{url}/api/runs", {"shop": "sunny", "message": "hi"})[1]["run_id"]
+    assert send(f"{url}/api/runs/{run_id}/decision", body)[0] == 422
 
 
 def test_deeply_nested_arguments_do_not_crash_the_worker(url, worker):
