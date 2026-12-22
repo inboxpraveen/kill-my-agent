@@ -1,0 +1,57 @@
+# The arena on the internet. See docs/deploy.md.
+# scripts/make_env.py writes a .env that makes `docker compose` use this file too.
+
+services:
+  db:
+    ports: !reset []
+
+  migrate:
+    environment:
+      KMA_WORKER_PASSWORD: ${KMA_WORKER_PASSWORD:?Run scripts/make_env.py first}
+      KMA_CHAOS_PASSWORD: ${KMA_CHAOS_PASSWORD:?}
+      KMA_PROVIDER_PASSWORD: ${KMA_PROVIDER_PASSWORD:?}
+      KMA_REFEREE_PASSWORD: ${KMA_REFEREE_PASSWORD:?}
+      KMA_API_PASSWORD: ${KMA_API_PASSWORD:?}
+
+  workers:
+    environment:
+      KMA_DAILY_TOKENS: ${KMA_DAILY_TOKENS:-1000000}
+
+  api:
+    ports: !reset []
+    environment:
+      KMA_PUBLIC: 1
+      KMA_OPERATOR_KEY: ${KMA_OPERATOR_KEY:?}
+
+  web:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      KMA_DOMAIN: ${KMA_DOMAIN:?Set the domain that points at this server}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      PGPASSWORD: ${KMA_DB_PASSWORD:?}
+    volumes: ["./backups:/backups"]
+    # Once a day, keeping two weeks. Copy them to another machine as well.
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          file=/backups/kma-$$(date +%Y-%m-%d-%H%M).dump
+          pg_dump -h db -U postgres -Fc kma > "$$file.part" && mv "$$file.part" "$$file"
+          find /backups -name 'kma-*.dump*' -mtime +14 -delete
+          sleep 86400
+        done
+
+volumes:
+  caddy:

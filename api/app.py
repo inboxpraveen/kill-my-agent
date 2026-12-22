@@ -1,7 +1,7 @@
 """Public API for the arena.
 
-There is no login in v0.1, so anyone who can reach this can also approve refunds. Keep it
-on localhost until v0.2 separates visitors from the person who approves.
+Anyone can start runs and read them. Approving refunds and dealing with what goes wrong
+takes the operator's key, if one is set. See api/visitors.py.
 """
 
 import json
@@ -12,33 +12,44 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field, field_validator
 
 from agent.checkpoints import CHECKPOINTS
+from agent.config import Config
 from agent.model import MAX_ARGUMENTS, storable
+from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
+from api.visitors import PUBLIC, RateLimit, is_operator, operator_only
 from engine import ledger
 
 DSN = os.environ["KMA_API_DSN"]
 PAGE = Path(__file__).parent.parent / "arena" / "index.html"
 MAX_BODY = 200_000  # room for the largest valid request
+MAX_WAITING = 30  # runs, when public. More than this and nobody's run gets done in time.
 MARKER = re.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+# Steps that carry text from a visitor or the model.
+SPOKEN = {"requested", "model_replied", "tool_result", "finished"}
+OPERATOR = [Depends(operator_only)]
 
 app = FastAPI(title="kill-my-agent")
+rate_limit = RateLimit()
 
 
 @app.middleware("http")
-async def limit_body(request, call_next):
-    """Turn away huge bodies before reading them. uvicorn holds a body to its stated length."""
+async def turn_away(request, call_next):
+    """Refuse huge bodies before reading them, and floods. uvicorn holds a body to its stated length."""
     if request.method == "POST":
         length = request.headers.get("content-length", "")
         if not length.isdigit():
             return JSONResponse({"detail": "Say how long the body is."}, 411)
         if int(length) > MAX_BODY:
             return JSONResponse({"detail": "That request is too big."}, 413)
+        await request.body()  # answering before it has arrived can cut the visitor off
+    if PUBLIC and not is_operator(request) and not rate_limit.allows(request):
+        return JSONResponse({"detail": "That's a lot of requests. Try again in a minute."}, 429)
     return await call_next(request)
 
 
@@ -96,6 +107,21 @@ class Decision(BaseModel):
     approved: bool
 
 
+class Hiding(BaseModel):
+    hidden: bool
+
+
+class Void(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def can_be_stored(cls, value):
+        if not storable(value):
+            raise ValueError("contains characters that can't be stored")
+        return value
+
+
 def connect():
     # If this process freezes mid-transaction, Postgres lets go of its locks after 5 seconds.
     return psycopg.connect(DSN, row_factory=dict_row, options="-c idle_in_transaction_session_timeout=5s")
@@ -107,15 +133,19 @@ def page():
 
 
 @app.get("/api/setup")
-def setup():
+def setup(request: Request):
     with connect() as conn:
         shops = conn.execute("SELECT id, name, approval_limit_cents FROM core.shops ORDER BY id DESC")
-        return {"shops": shops.fetchall(), "checkpoints": CHECKPOINTS}
+        return {"shops": shops.fetchall(), "checkpoints": CHECKPOINTS, "operator": is_operator(request)}
 
 
 @app.post("/api/runs", status_code=201)
 def create_run(new: NewRun):
     with connect() as conn:
+        if PUBLIC:
+            waiting = conn.execute("SELECT count(*) FROM core.runs WHERE status IN ('QUEUED', 'RUNNING')")
+            if waiting.fetchone()["count"] >= MAX_WAITING:
+                raise HTTPException(503, "The agent has its hands full. Try again in a minute.")
         order_id = new.order_id
         if order_id is None:
             order_id = f"{new.shop[:3].upper()}-{secrets.token_hex(5).upper()}"
@@ -124,7 +154,7 @@ def create_run(new: NewRun):
                 "INSERT INTO core.orders (id, shop_id, item, paid_cents) VALUES (%s, %s, %s, %s)",
                 (order_id, new.shop, item, new.paid_cents),
             )
-        script = [call.model_dump() for call in new.script] if new.script is not None else None
+        script = [scripted(call, order_id) for call in new.script] if new.script is not None else None
         try:
             run_id = ledger.open_run(
                 conn, shop_id=new.shop, order_id=order_id, message=new.message, script=script
@@ -140,6 +170,12 @@ def create_run(new: NewRun):
     return {"run_id": run_id, "order_id": order_id}
 
 
+def scripted(call: ToolCall, order_id: str) -> dict:
+    """"$ORDER" stands for the run's own order, whose ID may not exist until now."""
+    arguments = {name: order_id if value == "$ORDER" else value for name, value in call.arguments.items()}
+    return {"name": call.name, "arguments": arguments}
+
+
 @app.get("/api/runs")
 def list_runs():
     with connect() as conn:
@@ -147,7 +183,8 @@ def list_runs():
             """
             SELECT r.id, r.shop_id, r.order_id, r.status, r.created_at, f.amount_cents,
                    (SELECT count(*) FROM chaos.kills k WHERE k.run_id = r.id) AS kills,
-                   (SELECT count(*) FROM referee.breaks b WHERE b.run_id = r.id) AS breaks
+                   (SELECT count(*) FROM referee.breaks b LEFT JOIN referee.voids v USING (rule, run_id)
+                    WHERE b.run_id = r.id AND v.rule IS NULL) AS breaks
             FROM core.runs r LEFT JOIN core.refunds f ON f.run_id = r.id
             ORDER BY r.created_at DESC LIMIT 30
             """
@@ -162,6 +199,8 @@ def show_run(run_id: RunId):
             """
             SELECT r.id, r.shop_id, r.order_id, r.message, r.status, r.created_at, r.finished_at,
                    r.token_budget, o.paid_cents, f.amount_cents, f.status AS refund_status,
+                   (SELECT outcome FROM core.resolutions WHERE run_id = r.id) AS resolution,
+                   EXISTS (SELECT FROM core.hidden_runs WHERE run_id = r.id) AS hidden,
                    (SELECT coalesce(sum(coalesce(used_tokens, reserved_tokens)), 0)::int
                     FROM core.model_calls WHERE run_id = r.id) AS tokens,
                    (SELECT count(*) FROM provider.payouts WHERE reference = r.id) AS payouts
@@ -189,10 +228,18 @@ def show_run(run_id: RunId):
             """,
             {"run": run_id},
         ).fetchall()
+        if run["hidden"]:
+            run["message"] = None
         for step in run["trace"]:
-            step["payload"] = tidy(step["payload"])
+            hide = run["hidden"] and step["kind"] in SPOKEN
+            step["payload"] = None if hide else tidy(step["payload"])
         run["breaks"] = conn.execute(
-            "SELECT rule, detail, found_at FROM referee.breaks WHERE run_id = %s ORDER BY rule", (run_id,)
+            """
+            SELECT rule, detail, found_at, v.reason AS voided
+            FROM referee.breaks LEFT JOIN referee.voids v USING (rule, run_id)
+            WHERE run_id = %s ORDER BY rule
+            """,
+            (run_id,),
         ).fetchall()
         run["judged"] = conn.execute(
             # The extra second covers the gap between setting finished_at and committing it.
@@ -213,11 +260,63 @@ def tidy(payload: dict) -> dict:
     return payload
 
 
-@app.post("/api/runs/{run_id}/decision")
+@app.post("/api/runs/{run_id}/decision", dependencies=OPERATOR)
 def decide(run_id: RunId, decision: Decision):
     with connect() as conn:
-        if not ledger.decide(conn, run_id, approved=decision.approved, decided_by="local operator"):
+        if not ledger.decide(conn, run_id, approved=decision.approved, decided_by="operator"):
             raise HTTPException(409, "That run isn't waiting for a decision.")
+    return {"ok": True}
+
+
+@app.post("/api/runs/{run_id}/resolution", dependencies=OPERATOR)
+def resolve(run_id: RunId):
+    """Deal with a NEEDS_HUMAN run: finish its refund, or close it if it never had one.
+
+    Paying uses the key the refund has always had, so it can't pay twice, whatever a
+    worker managed to send before it died and however often this is called.
+    """
+    with connect() as conn:
+        run, refund = ledger.load(conn, run_id)
+    provider_ref = None
+    if run["status"] == "NEEDS_HUMAN" and refund:
+        provider = PaymentProvider(os.environ["KMA_PROVIDER_URL"], Config.provider_timeout)
+        try:
+            provider_ref = provider.find(refund) or provider.pay(refund, on_sent=lambda: None)
+        except PaymentUnknown:
+            raise HTTPException(502, "The provider gave no clear answer. It is safe to try again.") from None
+        except PaymentRefused as error:
+            raise HTTPException(502, f"The provider refused the payout: {error}.") from None
+    with connect() as conn:
+        if not ledger.resolve(conn, run_id, provider_ref):
+            raise HTTPException(409, "There is nothing to resolve on that run.")
+    return {"ok": True}
+
+
+@app.post("/api/runs/{run_id}/hidden", dependencies=OPERATOR)
+def hide(run_id: RunId, hiding: Hiding):
+    """Keep a run's text off the site, or put it back. The record itself isn't touched."""
+    with connect() as conn:
+        if hiding.hidden:
+            conn.execute("INSERT INTO core.hidden_runs (run_id) VALUES (%s) ON CONFLICT DO NOTHING", (run_id,))
+        else:
+            conn.execute("DELETE FROM core.hidden_runs WHERE run_id = %s", (run_id,))
+    return {"ok": True}
+
+
+@app.post("/api/runs/{run_id}/breaks/{rule}/void", dependencies=OPERATOR)
+def void(run_id: RunId, rule: int, why: Void):
+    """Say publicly why a break wasn't the agent's doing. It stays on the scoreboard."""
+    with connect() as conn:
+        try:
+            conn.execute(
+                "INSERT INTO referee.voids (rule, run_id, reason) VALUES (%s, %s, %s)", (rule, run_id, why.reason)
+            )
+        except psycopg.errors.ForeignKeyViolation:
+            raise HTTPException(404, "The referee found no such break.") from None
+        except psycopg.errors.UniqueViolation:
+            raise HTTPException(409, "That break is already void.") from None
+        except psycopg.errors.NumericValueOutOfRange:
+            raise HTTPException(404, "There are seven rules.") from None
     return {"ok": True}
 
 
@@ -235,6 +334,9 @@ def scoreboard():
             """
         ).fetchone()
         breaks = conn.execute(
-            "SELECT rule, run_id, detail, found_at FROM referee.breaks ORDER BY found_at DESC"
+            """
+            SELECT rule, run_id, detail, found_at, v.reason AS voided
+            FROM referee.breaks LEFT JOIN referee.voids v USING (rule, run_id) ORDER BY found_at DESC
+            """
         ).fetchall()
     return {**totals, "referee_awake": bool(totals["referee_awake"]), "breaks": breaks}

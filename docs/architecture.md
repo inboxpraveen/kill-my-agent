@@ -26,6 +26,7 @@ Once a refund is in the ledger, the model is never asked again.
 - **Queueing:** the refund closest to its deadline goes first.
 - **A hung model:** one worker only finishes refunds and never waits for a model.
 - **Endless crashes:** after five attempts, or 75% of the time limit, the run goes to a person.
+- **A big model bill:** tokens are capped per run, and over all runs in 24 hours.
 
 ## Who can touch what
 
@@ -35,10 +36,12 @@ the trace or see the provider's books. The referee can read everything and chang
 ## Known limits
 
 - **Row-level security stops hostile tool arguments and buggy queries, not hostile code.** The lease is a session setting that the worker sets itself. Anyone who can run arbitrary SQL as the worker could claim another run.
-- **`NEEDS_HUMAN` is where v0.1 stops.** Nothing yet lets a person resolve such a run. A refund already in the ledger stays reserved on its order, so that money can't be refunded again.
-- **There is no login.** Whoever can open the page can approve refunds. The ports only listen on localhost, and v0.2 has to fix this before anything goes public.
-- **The passwords in `db/01_roles.sql` are public.** They are for the local stack.
+- **An unresolved refund can be paid, never released.** The operator can finish it with the same key. Its money stays reserved on the order, because "not found" isn't proof that a request won't still land.
+- **The operator key is one shared secret.** There are no accounts, and the trace only says "operator".
+- **Without a key, everybody is the operator, and the default passwords are public.** That is the local setup. Public mode refuses to start without a key.
+- **Limits are per address.** Somebody with many addresses can fill the queue and make others wait. Refunds already approved still go first.
+- **Anyone can send another request for an order they see in a public run.** That is part of the game, and it only affects that order.
 - **Rule 6 has no second source.** The provider keeps its own books, but token use is recorded by the worker alone.
 - **Within one shop, the model can look up any order.** Only refunds are tied to the request's own order.
-- **Nothing replaces a frozen worker.** Its run moves on to another worker, but the frozen one stays lost until the stack restarts. Killed workers are replaced right away.
+- **A frozen worker is replaced after 30 seconds of silence**, or 90 if it was waiting for the model. Its run moves on much sooner.
 - **The database is trusted.** Losing it, or restoring an old backup, is out of scope.

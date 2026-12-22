@@ -21,6 +21,8 @@ class Config:
     model_max_tokens: int = 1000
     # Newer OpenAI models want "max_completion_tokens" here.
     model_max_tokens_field: str = "max_tokens"
+    # Tokens all runs together may take from the model in 24 hours. 0 means no limit.
+    daily_tokens: int = 0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -37,4 +39,5 @@ class Config:
             model_timeout=float(env.get("KMA_MODEL_TIMEOUT", cls.model_timeout)),
             model_max_tokens=int(env.get("KMA_MODEL_MAX_TOKENS", cls.model_max_tokens)),
             model_max_tokens_field=env.get("KMA_MODEL_MAX_TOKENS_FIELD", cls.model_max_tokens_field),
+            daily_tokens=int(env.get("KMA_DAILY_TOKENS", cls.daily_tokens)),
         )

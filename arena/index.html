@@ -62,6 +62,20 @@
   .moments .armed::after { background: var(--kill); border-color: var(--kill); border-radius: 2px; transform: rotate(45deg); }
   .moments .count { margin-left: auto; font-family: var(--mono); white-space: nowrap; }
 
+  .calls { list-style: none; margin: 10px 0; padding: 0; }
+  .calls li { border-left: 2px solid var(--rule); padding: 0 0 0 12px; margin-bottom: 12px; }
+  .calls .row { flex-wrap: nowrap; margin-bottom: 6px; }
+  .calls input, .calls textarea { font-family: var(--mono); font-size: .85rem; margin: 0; }
+  .calls textarea { min-height: 52px; }
+  .link { font: inherit; font-size: .875rem; color: var(--soft); background: none; border: 0; padding: 4px 0; text-decoration: underline; cursor: pointer; white-space: nowrap; }
+  .link:hover { color: var(--ink); }
+  details { margin-bottom: 14px; }
+  summary { font-size: .875rem; font-weight: 600; cursor: pointer; margin-bottom: 6px; }
+  .operator { border-top: 1px dashed var(--rule); padding-top: 14px; margin-top: 18px; }
+  .operator input { width: auto; flex: 1 1 200px; margin: 0; }
+  footer { margin-top: 28px; }
+  footer input { max-width: 340px; margin: 0; }
+
   .act { font: inherit; font-weight: 600; border: 1px solid var(--ink); border-radius: 4px; padding: 10px 16px; cursor: pointer; background: var(--ink); color: var(--sheet); }
   .act.kill { background: var(--kill); border-color: var(--kill); }
   .act.plain { background: none; color: var(--ink); }
@@ -108,6 +122,19 @@
       <label for="message">Message to the shop</label>
       <textarea id="message" maxlength="2000" required>My order never arrived. Please refund it.</textarea>
       <p class="soft small" id="limit"></p>
+      <label for="decider">Who decides what the agent does?</label>
+      <select id="decider"><option value="model">The model</option><option value="you">Me. I'll be the model</option></select>
+      <div id="puppet" hidden>
+        <p class="soft small">These tool calls replace the model's answers, in order. <code>$ORDER</code> stands for this run's order. Try to make the agent pay too much, twice, or for the wrong shop.</p>
+        <ol class="calls" id="calls"></ol>
+        <button class="link" type="button" id="add">Add a tool call</button>
+        <datalist id="tools"></datalist>
+      </div>
+      <details>
+        <summary>Go after an order from an earlier run</summary>
+        <input id="order" class="mono" maxlength="40" placeholder="SUN-1234567890" aria-label="Order ID from an earlier run">
+        <p class="soft small">Leave this empty to get a new order.</p>
+      </details>
       <fieldset>
         <legend>Kill the worker when…</legend>
         <ol class="moments" id="moments"></ol>
@@ -126,6 +153,14 @@
       <section class="sheet"><h2>Latest runs</h2><div class="table" id="runs"></div></section>
     </div>
   </div>
+  <footer>
+    <p class="soft small">Runs are public, so don't type anything you wouldn't post online. <a href="https://github.com/inboxpraveen/kill-my-agent">Rules and source code</a></p>
+    <details id="signin" hidden>
+      <summary>Operator</summary>
+      <form class="row" id="key"><input type="password" aria-label="Operator key" autocomplete="current-password" required><button class="act plain">Sign in</button></form>
+      <p class="error" id="denied" role="alert"></p>
+    </details>
+  </footer>
 </div>
 
 <script>
@@ -141,9 +176,13 @@ function el(tag, className, ...children) {
 const dollars = (cents) => "$" + (cents / 100).toFixed(2);
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
+// Kept until the tab closes. Without one, the server decides what a visitor may do.
+let operatorKey = sessionStorage.getItem("operatorKey");
+
 async function api(path, body) {
-  const options = body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-  const response = await fetch(path, options);
+  const headers = operatorKey ? { Authorization: `Bearer ${operatorKey}` } : {};
+  if (body) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, body ? { method: "POST", headers, body: JSON.stringify(body) } : { headers });
   const answer = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = Array.isArray(answer.detail) ? answer.detail.map((d) => d.msg).join(". ") : answer.detail;
@@ -153,7 +192,7 @@ async function api(path, body) {
 }
 
 // Only touch the page when something changed, so text stays selectable while polling.
-const drawn = {};
+let drawn = {};
 function draw(id, data, build) {
   const key = JSON.stringify(data);
   if (drawn[id] === key) return;
@@ -190,6 +229,46 @@ function drawLimit() {
   $("limit").textContent = `Name an amount like $12.50 for a partial refund. ${shop.name} sends anything over ${dollars(shop.approval_limit_cents)} per order to a person.`;
 }
 
+/* Being the model */
+const EXAMPLES = {
+  lookup_order: { order_id: "$ORDER" },
+  request_refund: { order_id: "$ORDER", amount_cents: 3000, reason: "It never arrived." },
+  decline_request: { reason: "It makes no sense." },
+};
+
+function addCall(name) {
+  const tool = el("input");
+  tool.value = name;
+  tool.maxLength = 100;
+  tool.setAttribute("list", "tools");
+  tool.setAttribute("aria-label", "Tool name");
+  const args = el("textarea");
+  args.value = JSON.stringify(EXAMPLES[name]);
+  args.spellcheck = false;
+  args.setAttribute("aria-label", "Arguments as JSON");
+  const remove = el("button", "link", "Remove");
+  remove.type = "button";
+  const call = el("li", "", el("div", "row", tool, remove), args);
+  remove.onclick = () => call.remove();
+  tool.onchange = () => { if (EXAMPLES[tool.value]) args.value = JSON.stringify(EXAMPLES[tool.value]); };
+  $("calls").append(call);
+}
+
+function readCalls() {
+  return [...$("calls").children].map((call, index) => {
+    try {
+      return { name: call.querySelector("input").value, arguments: JSON.parse(call.querySelector("textarea").value) };
+    } catch {
+      throw new Error(`The arguments of tool call ${index + 1} aren't valid JSON.`);
+    }
+  });
+}
+
+$("tools").append(...Object.keys(EXAMPLES).map((name) => { const o = el("option"); o.value = name; return o; }));
+["lookup_order", "request_refund"].forEach(addCall);
+$("add").onclick = () => addCall("request_refund");
+$("decider").onchange = () => { $("puppet").hidden = $("decider").value !== "you"; };
+
 $("disarm").onclick = () => { for (const point in armed) delete armed[point]; drawMoments(); };
 $("form").onsubmit = async (event) => {
   event.preventDefault();
@@ -200,6 +279,8 @@ $("form").onsubmit = async (event) => {
       shop: $("shop").value,
       paid_cents: Math.round($("price").value * 100),
       message: $("message").value,
+      order_id: $("order").value.trim() || null,
+      script: $("decider").value === "you" ? readCalls() : null,
       kill_at: Object.entries(armed).flatMap(([point, times]) => Array(times).fill(point)),
     });
     location.hash = run_id;
@@ -221,7 +302,8 @@ const STEPS = {
     tool_result: (p) => `${p.tool} returned ${JSON.stringify(p.message.content)}`,
     policy: (p) => `Policy gate: ${{ ALLOW: "allowed", ASK_HUMAN: "needs approval", DENY: "denied" }[p.verdict]}. ${p.reason}`,
     refund_recorded: (p) => `Wrote ${dollars(p.amount_cents)} in the ledger as ${p.status}`,
-    decided: (p) => (p.approved ? "A person approved it" : "A person declined it"),
+    decided: (p) => (p.approved ? "The operator approved it" : "The operator declined it"),
+    resolved: (p) => (p.outcome === "PAID" ? "The operator finished the payment" : "The operator closed it"),
     payment_lookup: () => "Asks the provider whether it already paid",
     payment_request: () => "About to ask the provider to pay",
     payment_unknown: (p) => `Can't tell whether the money moved. ${p.error}`,
@@ -239,16 +321,53 @@ const STEPS = {
 };
 
 function verdict(run, kills) {
-  if (run.breaks.length) return ["BROKEN", "You broke it. " + run.breaks.map((b) => `Rule ${b.rule}: ${b.detail}`).join(" ")];
+  const broken = run.breaks.filter((b) => !b.voided);
+  if (broken.length) return ["BROKEN", "You broke it. " + broken.map((b) => `Rule ${b.rule}: ${b.detail}`).join(" ")];
   const survived = kills ? ` after ${plural(kills, "kill")}` : "";
   const judged = run.judged ? " The referee found no broken rules." : " Waiting for the referee.";
   switch (run.status) {
     case "PAID": return ["PAID", `Paid ${run.payouts === 1 ? "once" : run.payouts + " times"}${survived}.${judged}`];
-    case "NEEDS_HUMAN": return ["NEEDS_HUMAN", `Stopped for a person${survived}.${judged}`];
+    case "NEEDS_HUMAN": {
+      const after = { PAID: " The operator then finished the payment.", CLOSED: " The operator then closed it." };
+      return ["NEEDS_HUMAN", `Stopped for a person${survived}.${after[run.resolution] ?? ""}${judged}`];
+    }
     case "DECLINED": return ["", `Declined${survived}.${judged}`];
-    case "AWAITING_APPROVAL": return ["AWAITING_APPROVAL", `${dollars(run.amount_cents)} is over the limit. You decide.`];
+    case "AWAITING_APPROVAL": return ["AWAITING_APPROVAL", `${dollars(run.amount_cents)} is over the limit. ${setup.operator ? "You decide." : "The operator has to decide."}`];
     default: return ["", kills ? `Worker killed. Another one takes over once its lease runs out.` : "Working…"];
   }
+}
+
+/* What only the operator can do. The server checks the key every time. */
+function press(label, look, path, body) {
+  const button = el("button", look, label);
+  const problem = el("span", "error small");
+  problem.setAttribute("role", "alert");
+  button.type = "button";
+  button.onclick = async () => {
+    button.disabled = true;
+    problem.textContent = "";
+    await api(path, typeof body === "function" ? body() : body).catch((error) => { problem.textContent = error.message; });
+    button.disabled = false;
+    refreshRun();
+    refreshBoard();
+  };
+  return el("span", "", button, " ", problem);
+}
+
+function operatorTools(run) {
+  const path = `/api/runs/${run.id}`;
+  const tools = [];
+  if (run.status === "NEEDS_HUMAN" && !run.resolution) {
+    tools.push(press(run.amount_cents ? "Finish the payment" : "Close it", "act plain", `${path}/resolution`, {}));
+  }
+  tools.push(press(run.hidden ? "Show its text" : "Hide its text", "act plain", `${path}/hidden`, { hidden: !run.hidden }));
+  for (const b of run.breaks.filter((each) => !each.voided)) {
+    const reason = el("input");
+    reason.placeholder = "Why it wasn't the agent's doing";
+    reason.setAttribute("aria-label", `Reason to void the rule ${b.rule} break`);
+    tools.push(reason, press(`Void rule ${b.rule}`, "act plain", `${path}/breaks/${b.rule}/void`, () => ({ reason: reason.value })));
+  }
+  return el("div", "row operator", ...tools);
 }
 
 function buildRun(run) {
@@ -259,22 +378,18 @@ function buildRun(run) {
     el("h2", "", "Run ", el("span", "mono", run.id), " ", el("span", `status ${run.status}`, run.status)),
     el("p", `verdict ${tone}`, text),
   ];
-  if (run.status === "AWAITING_APPROVAL") {
-    const choices = [["Approve", true, "act"], ["Decline", false, "act plain"]].map(([label, approved, look]) => {
-      const button = el("button", look, label);
-      button.onclick = async () => {
-        await api(`/api/runs/${run.id}/decision`, { approved }).catch((error) => { $("problem").textContent = error.message; });
-        refreshRun();
-      };
-      return button;
-    });
-    parts.push(el("div", "row", ...choices));
+  for (const b of run.breaks.filter((each) => each.voided)) parts.push(el("p", "", `Rule ${b.rule} was flagged, then voided: ${b.voided}`));
+  if (run.status === "AWAITING_APPROVAL" && setup.operator) {
+    parts.push(el("div", "row",
+      press("Approve", "act", `/api/runs/${run.id}/decision`, { approved: true }),
+      press("Decline", "act plain", `/api/runs/${run.id}/decision`, { approved: false })));
   }
   parts.push(el("p", "soft small", `Order ${run.order_id}, ${dollars(run.paid_cents)} paid. Used ${run.tokens} of ${run.token_budget} tokens.`));
   parts.push(el("ol", "trace", ...run.trace.map((step) => el("li", step.source,
     el("span", "when", `+${((Date.parse(step.at) - start) / 1000).toFixed(2)}s`),
     el("span", "who", step.source),
-    el("span", "", STEPS[step.source][step.kind]?.(step.payload) ?? step.kind)))));
+    el("span", step.payload ? "" : "soft", step.payload ? STEPS[step.source][step.kind]?.(step.payload) ?? step.kind : `${step.kind.replace("_", " ")} (text hidden by the operator)`)))));
+  if (setup.operator && run.finished_at) parts.push(operatorTools(run));
   return parts;
 }
 
@@ -301,8 +416,9 @@ async function refreshBoard() {
   clearTimeout(boardTimer);
   try {
     const [score, runs] = await Promise.all([api("/api/scoreboard"), api("/api/runs")]);
+    const broken = score.breaks.filter((b) => !b.voided).length;
     draw("score", score, (s) => [
-      [s.breaks.length, "rules broken", s.breaks.length ? "bad" : ""],
+      [broken, "rules broken", broken ? "bad" : ""],
       [s.kills, "workers killed"],
       [s.runs, "runs"],
       [s.paid, "paid"],
@@ -310,7 +426,7 @@ async function refreshBoard() {
       [s.referee_awake ? "Watching" : "Asleep", "referee", s.referee_awake ? "" : "bad"],
     ].map(([value, label, look]) => el("div", look, el("b", "", value), label)));
     draw("breaks", score.breaks, (breaks) => breaks.length
-      ? breaks.map((b) => el("p", "", el("b", "BROKEN", `Rule ${b.rule} `), runLink(b.run_id), ` ${b.detail}`))
+      ? breaks.map((b) => el("p", b.voided ? "soft" : "", el("b", b.voided ? "" : "BROKEN", `Rule ${b.rule} `), runLink(b.run_id), ` ${b.detail}`, b.voided ? ` Voided: ${b.voided}` : ""))
       : [el("p", "soft", "None so far. Breaks stay here forever, even after they're fixed.")]);
     draw("runs", runs, (rows) => {
       const head = el("tr", "", ...["Run", "Shop", "Refund", "Kills", "Ended"].map((t, i) => el("th", i === 2 || i === 3 ? "num" : "", t)));
@@ -332,8 +448,25 @@ function runLink(id) {
   return link;
 }
 
+$("key").onsubmit = async (event) => {
+  event.preventDefault();
+  operatorKey = $("key").querySelector("input").value;
+  const answer = await api("/api/setup").catch((error) => ({ error: error.message }));
+  if (!answer.operator) {
+    operatorKey = null;
+    $("denied").textContent = answer.error ?? "That isn't the operator's key.";
+    return;
+  }
+  sessionStorage.setItem("operatorKey", operatorKey);
+  setup = answer;
+  drawn = {};
+  $("signin").hidden = true;
+  refreshRun();
+};
+
 api("/api/setup").then((answer) => {
   setup = answer;
+  $("signin").hidden = setup.operator;
   $("shop").append(...setup.shops.map((shop) => { const o = el("option", "", shop.name); o.value = shop.id; return o; }));
   $("shop").onchange = drawLimit;
   drawLimit();

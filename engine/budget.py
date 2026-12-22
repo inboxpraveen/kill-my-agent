@@ -17,6 +17,11 @@ def reserve(conn, run_id: str, tokens: int) -> int | None:
     return row["id"] if row else None
 
 
+def used_today(conn) -> int:
+    """Tokens all runs took from the real model in 24 hours. Nobody else can add any until this commits."""
+    return conn.execute("SELECT core.tokens_today() AS tokens").fetchone()["tokens"]
+
+
 def settle(conn, call_id: int, used_tokens: int) -> None:
     """Swap the reservation for the real count. Unsettled calls stay fully charged."""
     conn.execute(
