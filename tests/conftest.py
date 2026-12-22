@@ -137,8 +137,12 @@ def of(run: dict, kind: str) -> list[dict]:
 
 
 def broken_rules(run_id: str) -> set[int]:
-    """Have the referee check everything, then return the rules this run broke."""
+    """Have the referee sweep once, then return the rules this run broke.
+
+    The sweep starts after the last run, so nothing is found just because its turn came. The
+    referee has to notice by itself that the run changed.
+    """
     with psycopg.connect(dsn("referee"), autocommit=True) as conn:
-        check_all(conn)
+        check_all(conn, after="run_z")
         rows = conn.execute("SELECT rule FROM referee.breaks WHERE run_id = %s", (run_id,)).fetchall()
     return {rule for rule, in rows}

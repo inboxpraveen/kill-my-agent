@@ -17,38 +17,61 @@ CHECKS = {int(path.name[0]): path.read_text(encoding="utf-8")
           for path in sorted(Path(__file__).with_name("checks").glob("*.sql"))}
 
 
-def check_all(conn: psycopg.Connection) -> None:
-    """Run every check once and record any new break.
+# Every run that may have changed since a moment, or whose approved refund is still on the clock.
+CHANGED = """
+    SELECT run_id FROM core.events WHERE at >= $1
+    UNION SELECT run_id FROM core.messages WHERE sent_at >= $1
+    UNION SELECT run_id FROM core.model_calls WHERE created_at >= $1
+    UNION SELECT reference FROM provider.payouts WHERE created_at >= $1
+    UNION SELECT run_id FROM core.refunds WHERE status IN ('APPROVED', 'SENDING')
+"""
+SLICE = 200
 
-    Each check is one statement, so it sees a single moment in time and can't mistake
-    a half-finished step for a break.
+
+def check_all(conn: psycopg.Connection, after: str = "") -> str:
+    """Check the runs that changed since the last sweep, plus the next few of all runs, and
+    record any new break. Returns the run to continue after.
+
+    The second part comes round to every run again and again, so nothing depends on the agent
+    leaving a trace of what it did. Each check is one statement, so it sees a single moment in
+    time and can't mistake a half-finished step for a break.
     """
-    started_at = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    db = psycopg.RawCursor(conn)  # the checks use $1, because % means something else in them
+    started_at = db.execute("SELECT clock_timestamp()").fetchone()[0]
+    # The extra minute covers whatever was being written during the last sweep.
+    since = db.execute(
+        "SELECT coalesce(max(started_at) - interval '1 minute', '-infinity')::text FROM referee.last_check"
+    ).fetchone()[0]
+    in_turn = [run_id for run_id, in db.execute(
+        "SELECT id FROM core.runs WHERE id > $1 ORDER BY id LIMIT $2", (after, SLICE))]
+    runs = list({run_id for run_id, in db.execute(CHANGED, (since,))}.union(in_turn))
     for rule, query in CHECKS.items():
-        for run_id, detail in conn.execute(query).fetchall():
-            new = conn.execute(
+        for run_id, detail in db.execute(query, (runs,)).fetchall():
+            new = db.execute(
                 """
-                INSERT INTO referee.breaks (rule, run_id, detail) VALUES (%s, %s, %s)
+                INSERT INTO referee.breaks (rule, run_id, detail) VALUES ($1, $2, $3)
                 ON CONFLICT DO NOTHING RETURNING 1
                 """,
                 (rule, run_id, detail),
             ).fetchone()
             if new:
                 log.warning("Rule %s broken by %s: %s", rule, run_id, detail)
-    conn.execute(
+    db.execute(
         """
-        INSERT INTO referee.last_check (started_at) VALUES (%s)
+        INSERT INTO referee.last_check (started_at) VALUES ($1)
         ON CONFLICT (only_row) DO UPDATE SET started_at = excluded.started_at
         """,
         (started_at,),
     )
+    return in_turn[-1] if len(in_turn) == SLICE else ""
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    after = ""
     with psycopg.connect(os.environ["KMA_REFEREE_DSN"], autocommit=True) as conn:
         while True:
-            check_all(conn)
+            after = check_all(conn, after)
             time.sleep(1)
 
 

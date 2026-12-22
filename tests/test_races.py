@@ -9,6 +9,7 @@ from agent.config import Config
 from agent.worker import Worker
 from api import app as api
 from chaos.supervisor import WorkerProcess
+from engine.lease import claim
 from tests.conftest import background, broken_rules, drain, of, serving, submit, wait_for
 
 
@@ -54,6 +55,17 @@ def test_workers_that_lost_their_supervisor_take_no_new_runs(provider, admin):
     run_id = submit()
     time.sleep(1)
     assert of(api.show_run(run_id), "claimed") == []
+
+
+def test_a_fresh_run_goes_before_one_that_keeps_losing_its_worker(worker, admin):
+    crashing = submit()
+    assert claim(worker.conn, "doomed", 0).run_id == crashing
+    fresh = submit()
+    assert claim(worker.conn, "doomed", 0).run_id == crashing, "losing a worker once must not cost its place"
+    assert claim(worker.conn, "next", 60).run_id == fresh
+    assert claim(worker.conn, "next", 60).run_id == crashing
+    owner = "SELECT proowner::regrole::text AS name FROM pg_proc WHERE oid = 'core.claim_run'::regproc"
+    assert admin.execute(owner).fetchone()["name"] == "kma_definer"
 
 
 def test_not_found_can_mean_not_yet(provider):
