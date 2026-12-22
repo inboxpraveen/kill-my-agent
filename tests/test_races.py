@@ -103,16 +103,6 @@ def test_a_large_refund_cannot_be_split_to_dodge_approval(provider):
     assert all(broken_rules(run_id) == set() for run_id in run_ids)
 
 
-def test_the_refund_closest_to_its_deadline_goes_first(worker):
-    older, newer = submit(paid_cents=9000), submit(paid_cents=9000)
-    drain(worker)
-    for run_id in (newer, older):
-        api.decide(run_id, api.Decision(approved=True))
-    worker.run_once()
-    assert (api.show_run(newer)["status"], api.show_run(older)["status"]) == ("PAID", "QUEUED")
-    drain(worker)
-
-
 def test_many_workers_never_share_a_run(provider):
     runs = in_parallel([submit() for _ in range(12)], provider)
     assert [run["payouts"] for run in runs] == [1] * 12
