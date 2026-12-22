@@ -40,4 +40,5 @@ the trace or see the provider's books. The referee can read everything and chang
 - **The passwords in `db/01_roles.sql` are public.** They are for the local stack.
 - **Rule 6 has no second source.** The provider keeps its own books, but token use is recorded by the worker alone.
 - **Within one shop, the model can look up any order.** Only refunds are tied to the request's own order.
+- **Nothing replaces a frozen worker.** Its run moves on to another worker, but the frozen one stays lost until the stack restarts. Killed workers are replaced right away.
 - **The database is trusted.** Losing it, or restoring an old backup, is out of scope.
