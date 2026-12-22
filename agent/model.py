@@ -26,11 +26,11 @@ class Reply:
 
 
 def storable(value) -> bool:
-    """True if Postgres can keep this as jsonb: no NULs, broken Unicode, NaN or Infinity."""
+    """True if Postgres can keep this as jsonb: no NULs, broken Unicode, NaN, Infinity or absurd nesting."""
     try:
         text = json.dumps(value, ensure_ascii=False, allow_nan=False)
         text.encode()
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return "\\u0000" not in text
 
@@ -61,6 +61,11 @@ def clean(message) -> dict:
     return cleaned
 
 
+def _utf8(value) -> bytes:
+    # Not escaped to ASCII, which would make other scripts look up to six times longer.
+    return json.dumps(value, ensure_ascii=False).encode()
+
+
 class EndpointModel:
     """Any endpoint that speaks the OpenAI chat completions format."""
 
@@ -69,12 +74,13 @@ class EndpointModel:
         self.timeout = config.model_timeout
 
     def _body(self, messages: list[dict]) -> bytes:
-        return json.dumps({
+        body = {
             "model": self._config.model_name,
             "messages": messages,
             "tools": TOOLS,
             self._config.model_max_tokens_field: self._config.model_max_tokens,
-        }).encode()
+        }
+        return _utf8(body)
 
     def most_tokens(self, messages: list[dict]) -> int:
         """Upper bound for the call. A token is at least one byte, so bytes can't undercount."""
@@ -108,7 +114,7 @@ class ScriptedModel:
         self._script = script
 
     def most_tokens(self, messages: list[dict]) -> int:
-        return len(json.dumps(messages)) // 4 + 50
+        return len(_utf8(messages)) // 4 + 50
 
     def reply(self, messages: list[dict]) -> Reply:
         turn = sum(message["role"] == "assistant" for message in messages)

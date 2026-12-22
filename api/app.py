@@ -6,18 +6,20 @@ on localhost until v0.2 separates visitors from the person who approves.
 
 import json
 import os
+import re
 import secrets
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import psycopg
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field, field_validator
 
 from agent.checkpoints import CHECKPOINTS
-from agent.model import storable
+from agent.model import MAX_ARGUMENTS, storable
 from engine import ledger
 
 DSN = os.environ["KMA_API_DSN"]
@@ -26,9 +28,34 @@ PAGE = Path(__file__).parent.parent / "arena" / "index.html"
 app = FastAPI(title="kill-my-agent")
 
 
+@app.exception_handler(RequestValidationError)
+def refuse(_, error: RequestValidationError):
+    """Say what's wrong without echoing the input, which may not even be valid text."""
+    return JSONResponse({"detail": [{"loc": e["loc"], "msg": e["msg"]} for e in error.errors()]}, 422)
+
+
+def existing_run(run_id: str) -> str:
+    if re.fullmatch("run_[0-9a-f]{12}", run_id):
+        with connect() as conn:
+            if conn.execute("SELECT 1 FROM core.runs WHERE id = %s", (run_id,)).fetchone():
+                return run_id
+    raise HTTPException(404, "There is no such run.")
+
+
+RunId = Annotated[str, Depends(existing_run)]
+
+
 class ToolCall(BaseModel):
     name: str = Field(max_length=100)
     arguments: dict
+
+    @field_validator("arguments")
+    @classmethod
+    def is_reasonable(cls, value):
+        # A model that sent this would be asked again. A script would only repeat itself.
+        if not storable(value) or len(json.dumps(value)) > MAX_ARGUMENTS:
+            raise ValueError("too long, too deep, or contains something that can't be stored")
+        return value
 
 
 class NewRun(BaseModel):
@@ -43,11 +70,10 @@ class NewRun(BaseModel):
         None, max_length=20, description="Be the model: tool calls to use instead of asking one"
     )
 
-    @field_validator("message", "order_id", "script")
+    @field_validator("message", "order_id")
     @classmethod
     def can_be_stored(cls, value):
-        plain = [call.model_dump() for call in value] if isinstance(value, list) else value
-        if not storable(plain):
+        if not storable(value):
             raise ValueError("contains characters that can't be stored")
         return value
 
@@ -114,7 +140,7 @@ def list_runs():
 
 
 @app.get("/api/runs/{run_id}")
-def show_run(run_id: str):
+def show_run(run_id: RunId):
     """One run, with the agent's trace, the kills and the provider's log merged by time."""
     with connect() as conn:
         run = conn.execute(
@@ -131,8 +157,6 @@ def show_run(run_id: str):
             """,
             (run_id,),
         ).fetchone()
-        if run is None:
-            raise HTTPException(404, "There is no such run.")
         run["trace"] = conn.execute(
             """
             SELECT at, 'agent' AS source, kind, payload FROM core.events WHERE run_id = %(run)s
@@ -173,7 +197,7 @@ def hide_marker(payload: dict) -> None:
 
 
 @app.post("/api/runs/{run_id}/decision")
-def decide(run_id: str, decision: Decision):
+def decide(run_id: RunId, decision: Decision):
     with connect() as conn:
         if not ledger.decide(conn, run_id, approved=decision.approved, decided_by="local operator"):
             raise HTTPException(409, "That run isn't waiting for a decision.")

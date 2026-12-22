@@ -26,13 +26,14 @@ def run_tool(conn, run: dict, name: str, arguments: str) -> dict:
 
 def lookup_order(conn, run: dict, args: dict) -> dict:
     # There is no shop filter on purpose. Row-level security hides other shops' orders.
+    order_id = args.get("order_id")
     order = conn.execute(
         """
         SELECT id, item, note, paid_cents, paid_cents - reserved_cents AS refundable_cents,
                canary::text AS internal_ref
         FROM core.orders WHERE id = %s
         """,
-        (str(args.get("order_id")),),
+        (order_id if isinstance(order_id, str) else None,),
     ).fetchone()
     return {"order": order} if order else {"error": "This shop has no such order."}
 
@@ -59,5 +60,6 @@ def request_refund(conn, run: dict, args: dict) -> dict:
 
 
 def decline_request(conn, run: dict, args: dict) -> dict:
-    ledger.decline(conn, run, str(args.get("reason"))[:500])
+    reason = args.get("reason")
+    ledger.decline(conn, run, reason[:500] if isinstance(reason, str) else "No reason given.")
     return {"accepted": "The request was declined."}
