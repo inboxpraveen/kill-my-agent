@@ -22,11 +22,14 @@ services:
     environment:
       KMA_PUBLIC: 1
       KMA_OPERATOR_KEY: ${KMA_OPERATOR_KEY:?}
+      KMA_MAX_DATABASE_GB: ${KMA_MAX_DATABASE_GB:-2}
 
   web:
     image: caddy:2
     restart: unless-stopped
-    ports: ["80:80", "443:443", "443:443/udp"]
+    # IPv4 only. Over IPv6, Docker would show Caddy its own address instead of the visitor's, and
+    # everybody would share one limit.
+    ports: ["0.0.0.0:80:80", "0.0.0.0:443:443", "0.0.0.0:443:443/udp"]
     environment:
       KMA_DOMAIN: ${KMA_DOMAIN:?Set the domain that points at this server}
     volumes:
@@ -41,16 +44,22 @@ services:
     environment:
       PGPASSWORD: ${KMA_DB_PASSWORD:?}
     volumes: ["./backups:/backups"]
-    # Once a day, keeping two weeks. Copy them to another machine as well.
+    # Once a day, keeping two weeks. Copy them to another machine as well. If one fails, as it does
+    # while Postgres is still starting, it tries again in a minute and deletes nothing.
     command:
       - sh
       - -c
       - |
         while true; do
           file=/backups/kma-$$(date +%Y-%m-%d-%H%M).dump
-          pg_dump -h db -U postgres -Fc kma > "$$file.part" && mv "$$file.part" "$$file"
-          find /backups -name 'kma-*.dump*' -mtime +14 -delete
-          sleep 86400
+          if pg_dump -h db -U postgres -Fc kma > "$$file.part"; then
+            mv "$$file.part" "$$file"
+            find /backups -name 'kma-*.dump*' -mtime +14 -delete
+            sleep 86400
+          else
+            rm -f "$$file.part"
+            sleep 60
+          fi
         done
 
 volumes:
