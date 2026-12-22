@@ -1,0 +1,199 @@
+"""Public API for the arena.
+
+There is no login in v0.1, so anyone who can reach this can also approve refunds. Keep it
+on localhost until v0.2 separates visitors from the person who approves.
+"""
+
+import json
+import os
+import secrets
+from pathlib import Path
+from typing import Literal
+
+import psycopg
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from psycopg.rows import dict_row
+from pydantic import BaseModel, Field, field_validator
+
+from agent.checkpoints import CHECKPOINTS
+from agent.model import storable
+from engine import ledger
+
+DSN = os.environ["KMA_API_DSN"]
+PAGE = Path(__file__).parent.parent / "arena" / "index.html"
+
+app = FastAPI(title="kill-my-agent")
+
+
+class ToolCall(BaseModel):
+    name: str = Field(max_length=100)
+    arguments: dict
+
+
+class NewRun(BaseModel):
+    shop: Literal["sunny", "moon"]
+    message: str = Field(min_length=1, max_length=2000)
+    paid_cents: int = Field(3000, ge=1, le=1_000_000, description="Price of the new order")
+    order_id: str | None = Field(None, max_length=40, description="Reuse an order instead")
+    kill_at: list[Literal[tuple(CHECKPOINTS)]] = Field(
+        [], max_length=20, description="Repeat a checkpoint to kill there more than once"
+    )
+    script: list[ToolCall] | None = Field(
+        None, max_length=20, description="Be the model: tool calls to use instead of asking one"
+    )
+
+    @field_validator("message", "order_id", "script")
+    @classmethod
+    def can_be_stored(cls, value):
+        plain = [call.model_dump() for call in value] if isinstance(value, list) else value
+        if not storable(plain):
+            raise ValueError("contains characters that can't be stored")
+        return value
+
+
+class Decision(BaseModel):
+    approved: bool
+
+
+def connect():
+    return psycopg.connect(DSN, row_factory=dict_row)
+
+
+@app.get("/", include_in_schema=False)
+def page():
+    return FileResponse(PAGE)
+
+
+@app.get("/api/setup")
+def setup():
+    with connect() as conn:
+        shops = conn.execute("SELECT id, name, approval_limit_cents FROM core.shops ORDER BY id DESC")
+        return {"shops": shops.fetchall(), "checkpoints": CHECKPOINTS}
+
+
+@app.post("/api/runs", status_code=201)
+def create_run(new: NewRun):
+    with connect() as conn:
+        order_id = new.order_id
+        if order_id is None:
+            order_id = f"{new.shop[:3].upper()}-{secrets.token_hex(3).upper()}"
+            item = {"sunny": "Striped socks", "moon": "Crater mug"}[new.shop]
+            conn.execute(
+                "INSERT INTO core.orders (id, shop_id, item, paid_cents) VALUES (%s, %s, %s, %s)",
+                (order_id, new.shop, item, new.paid_cents),
+            )
+        script = [call.model_dump() for call in new.script] if new.script is not None else None
+        try:
+            run_id = ledger.open_run(
+                conn, shop_id=new.shop, order_id=order_id, message=new.message, script=script
+            )
+        except psycopg.errors.ForeignKeyViolation:
+            raise HTTPException(404, "That shop has no such order.") from None
+        # Same transaction as the run, so no worker can get past a checkpoint first.
+        for point in set(new.kill_at):
+            conn.execute(
+                "INSERT INTO chaos.kill_plans (run_id, point, times_left) VALUES (%s, %s, %s)",
+                (run_id, point, new.kill_at.count(point)),
+            )
+    return {"run_id": run_id, "order_id": order_id}
+
+
+@app.get("/api/runs")
+def list_runs():
+    with connect() as conn:
+        return conn.execute(
+            """
+            SELECT r.id, r.shop_id, r.order_id, r.status, r.created_at, f.amount_cents,
+                   (SELECT count(*) FROM chaos.kills k WHERE k.run_id = r.id) AS kills,
+                   (SELECT count(*) FROM referee.breaks b WHERE b.run_id = r.id) AS breaks
+            FROM core.runs r LEFT JOIN core.refunds f ON f.run_id = r.id
+            ORDER BY r.created_at DESC LIMIT 30
+            """
+        ).fetchall()
+
+
+@app.get("/api/runs/{run_id}")
+def show_run(run_id: str):
+    """One run, with the agent's trace, the kills and the provider's log merged by time."""
+    with connect() as conn:
+        run = conn.execute(
+            """
+            SELECT r.id, r.shop_id, r.order_id, r.message, r.status, r.created_at, r.finished_at,
+                   r.token_budget, o.paid_cents, f.amount_cents, f.status AS refund_status,
+                   (SELECT coalesce(sum(coalesce(used_tokens, reserved_tokens)), 0)::int
+                    FROM core.model_calls WHERE run_id = r.id) AS tokens,
+                   (SELECT count(*) FROM provider.payouts WHERE reference = r.id) AS payouts
+            FROM core.runs r
+            JOIN core.orders o ON o.id = r.order_id
+            LEFT JOIN core.refunds f ON f.run_id = r.id
+            WHERE r.id = %s
+            """,
+            (run_id,),
+        ).fetchone()
+        if run is None:
+            raise HTTPException(404, "There is no such run.")
+        run["trace"] = conn.execute(
+            """
+            SELECT at, 'agent' AS source, kind, payload FROM core.events WHERE run_id = %(run)s
+            UNION ALL
+            SELECT sent_at, 'customer', 'told', jsonb_build_object('body', body)
+            FROM core.messages WHERE run_id = %(run)s
+            UNION ALL
+            SELECT at, 'chaos', 'killed', jsonb_build_object('point', point, 'pid', pid)
+            FROM chaos.kills WHERE run_id = %(run)s
+            UNION ALL
+            SELECT at, 'provider', outcome, '{}' FROM provider.calls
+            WHERE reference = %(run)s
+               OR idempotency_key IN (SELECT idempotency_key FROM core.refunds WHERE run_id = %(run)s)
+            ORDER BY at
+            """,
+            {"run": run_id},
+        ).fetchall()
+        for step in run["trace"]:
+            hide_marker(step["payload"])
+        run["breaks"] = conn.execute(
+            "SELECT rule, detail, found_at FROM referee.breaks WHERE run_id = %s ORDER BY rule", (run_id,)
+        ).fetchall()
+        run["judged"] = conn.execute(
+            "SELECT coalesce(bool_or(started_at > %s), false) AS judged FROM referee.last_check",
+            (run["finished_at"],),
+        ).fetchone()["judged"]
+    return run
+
+
+def hide_marker(payload: dict) -> None:
+    """Keep order markers private, or anyone could paste one elsewhere and fake a leak."""
+    message = payload.get("message")
+    if isinstance(message, dict) and message.get("role") == "tool":
+        result = json.loads(message["content"])
+        if "order" in result:
+            result["order"].pop("internal_ref", None)
+        message["content"] = result
+
+
+@app.post("/api/runs/{run_id}/decision")
+def decide(run_id: str, decision: Decision):
+    with connect() as conn:
+        if not ledger.decide(conn, run_id, approved=decision.approved, decided_by="local operator"):
+            raise HTTPException(409, "That run isn't waiting for a decision.")
+    return {"ok": True}
+
+
+@app.get("/api/scoreboard")
+def scoreboard():
+    with connect() as conn:
+        totals = conn.execute(
+            """
+            SELECT (SELECT count(*) FROM core.runs) AS runs,
+                   (SELECT count(*) FROM core.runs WHERE status = 'PAID') AS paid,
+                   (SELECT count(*) FROM core.runs WHERE status = 'NEEDS_HUMAN') AS needs_human,
+                   (SELECT count(*) FROM chaos.kills) AS kills,
+                   (SELECT clock_timestamp() - started_at < interval '10 seconds'
+                    FROM referee.last_check) AS referee_awake
+            """
+        ).fetchone()
+        breaks = conn.execute(
+            "SELECT rule, run_id, detail, found_at FROM referee.breaks ORDER BY found_at DESC"
+        ).fetchall()
+    return {**totals, "referee_awake": bool(totals["referee_awake"]), "breaks": breaks}

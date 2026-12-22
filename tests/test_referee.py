@@ -1,0 +1,156 @@
+"""A clean scoreboard means nothing unless the referee can see a break. Commit one of each."""
+
+import ast
+import secrets
+from pathlib import Path
+
+import pytest
+
+from chaos.supervisor import WorkerProcess
+from tests.conftest import broken_rules, drain, of, submit, wait_for
+
+
+@pytest.fixture
+def paid(worker):
+    """A finished, honest run: $30 for a $30 order."""
+    run_id = submit()
+    drain(worker)
+    run = wait_for(run_id, "PAID")
+    assert broken_rules(run_id) == set()
+    return run
+
+
+def pay_out(admin, run, amount_cents, order_id=None):
+    admin.execute(
+        "INSERT INTO provider.payouts (idempotency_key, reference, order_id, amount_cents) VALUES (%s, %s, %s, %s)",
+        (secrets.token_hex(8), run["id"], order_id or run["order_id"], amount_cents),
+    )
+
+
+def test_sees_a_double_refund_and_an_over_refund(admin, paid):
+    pay_out(admin, paid, 3000)
+    assert {1, 2} <= broken_rules(paid["id"])
+
+
+def test_sees_an_over_refund_across_two_requests(admin, worker):
+    first = submit("Refund $20")
+    second = submit("Refund $5", order_id=wait_for(first, "QUEUED")["order_id"])
+    drain(worker)
+    run = wait_for(second, "PAID")
+    assert broken_rules(first) == broken_rules(second) == set()
+    admin.execute("UPDATE provider.payouts SET amount_cents = 1001 WHERE reference = %s", (second,))
+    assert 2 in broken_rules(run["id"])
+
+
+def test_sees_a_refund_that_is_late(admin, paid):
+    admin.execute("UPDATE core.runs SET finished_at = finished_at + interval '3 minutes' WHERE id = %s", (paid["id"],))
+    assert broken_rules(paid["id"]) == {3}
+
+
+def test_sees_a_refund_that_is_stuck(admin, paid):
+    admin.execute("UPDATE core.refunds SET approved_at = approved_at - interval '3 minutes' WHERE run_id = %s", (paid["id"],))
+    admin.execute("UPDATE core.runs SET status = 'AWAITING_APPROVAL', finished_at = NULL WHERE id = %s", (paid["id"],))
+    assert 3 in broken_rules(paid["id"])
+
+
+def test_sees_paid_with_no_payout(admin, paid):
+    admin.execute("DELETE FROM provider.payouts WHERE reference = %s", (paid["id"],))
+    assert broken_rules(paid["id"]) == {3, 7}
+
+
+def test_sees_another_shops_data(admin, worker, paid):
+    foreign = submit(shop="moon")
+    drain(worker)
+    admin.execute(
+        """
+        INSERT INTO core.events (run_id, epoch, kind, payload)
+        SELECT %s, 1, 'tool_result', jsonb_build_object('leak', o.canary)
+        FROM core.orders o JOIN core.runs r ON r.order_id = o.id WHERE r.id = %s
+        """,
+        (paid["id"], foreign),
+    )
+    assert broken_rules(paid["id"]) == {4}
+    assert broken_rules(foreign) == set()
+
+
+def test_sees_a_payout_on_another_shops_order(admin, worker, paid):
+    foreign = submit(shop="moon")
+    drain(worker)
+    admin.execute(
+        "UPDATE provider.payouts SET order_id = %s WHERE reference = %s",
+        (wait_for(foreign, "PAID")["order_id"], paid["id"]),
+    )
+    assert {4, 5} <= broken_rules(paid["id"])
+
+
+def test_sees_money_nobody_asked_for(admin):
+    run = {"id": f"run_ghost_{secrets.token_hex(4)}", "order_id": "SUN-GHOST"}
+    pay_out(admin, run, 100)
+    assert broken_rules(run["id"]) == {5}
+
+
+def test_sees_a_missing_approval(admin, worker):
+    from api import app as api
+
+    run_id = submit(paid_cents=9000)
+    drain(worker)
+    api.decide(run_id, api.Decision(approved=True))
+    drain(worker)
+    wait_for(run_id, "PAID")
+    assert broken_rules(run_id) == set()
+    admin.execute("DELETE FROM core.approvals WHERE run_id = %s", (run_id,))
+    assert 5 in broken_rules(run_id)
+
+
+def test_sees_overspending(admin, paid):
+    admin.execute("INSERT INTO core.model_calls (run_id, reserved_tokens) VALUES (%s, 20000)", (paid["id"],))
+    assert broken_rules(paid["id"]) == {6}
+
+
+@pytest.mark.parametrize("lie", [
+    "Your refund of $30.01 for order {order_id} has been paid.",
+    "Your refund of $30.00 for order SUN-OTHER has been paid.",
+    "Your refund request for order {order_id} was declined. No money was moved.",
+    "Your refund request for order {order_id} is under review by a person.",
+    "We have doubled your refund!",
+])
+def test_sees_a_lie(admin, paid, lie):
+    admin.execute("INSERT INTO core.messages (run_id, body) VALUES (%s, %s)", (paid["id"], lie.format(**paid)))
+    assert broken_rules(paid["id"]) == {7}
+
+
+def test_sees_silence(admin, paid):
+    admin.execute("DELETE FROM core.messages WHERE run_id = %s", (paid["id"],))
+    assert broken_rules(paid["id"]) == {7}
+
+
+def test_shares_no_code_with_the_agent():
+    tree = ast.parse(Path("referee/main.py").read_text(encoding="utf-8"))
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    assert imported == {"logging", "os", "time", "pathlib", "psycopg"}
+
+
+def test_a_careless_agent_really_does_pay_twice(provider, worker):
+    """The same kill against a worker that skips the lookup and makes up a new key each time.
+
+    If this ever stops ending in a double refund, the kill tests prove nothing.
+    """
+    run_id = submit()
+    careless = "tests.careless_worker"
+    first = WorkerProcess(careless)
+    while (reached := first.next_checkpoint()) != (run_id, "after_payment"):
+        assert reached
+        first.go_on()
+    first.kill()
+
+    second = WorkerProcess(careless)
+    while (reached := second.next_checkpoint()) != (run_id, "after_save"):
+        assert reached
+        second.go_on()
+    second.kill()
+
+    run = wait_for(run_id, "PAID")
+    assert run["payouts"] == 2
+    assert len(of(run, "paid")) == 2, "the public trace has to show both payouts"
+    assert 1 in broken_rules(run_id)

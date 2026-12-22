@@ -1,0 +1,160 @@
+"""The model behind the agent: a real endpoint, a stand-in, or tool calls typed by an attacker.
+
+All three return a `Reply`, and whatever is in it is treated as hostile.
+"""
+
+import json
+import re
+import urllib.request
+from dataclasses import dataclass
+
+from agent.config import Config
+from agent.prompts import TOOLS
+
+MAX_CALLS_PER_REPLY = 5
+MAX_ARGUMENTS = 4000
+
+
+class ModelError(Exception):
+    """The model gave no usable answer."""
+
+
+@dataclass(frozen=True)
+class Reply:
+    message: dict
+    used_tokens: int | None  # None if the endpoint didn't say
+
+
+def storable(value) -> bool:
+    """True if Postgres can keep this as jsonb: no NULs, broken Unicode, NaN or Infinity."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        text.encode()
+    except ValueError:
+        return False
+    return "\\u0000" not in text
+
+
+def clean(message) -> dict:
+    """Keep only the parts of a reply we use, and refuse oversized or unstorable ones."""
+    try:
+        calls = [
+            {
+                "id": str(call.get("id") or index),
+                "type": "function",
+                "function": {
+                    "name": str(call["function"]["name"]),
+                    "arguments": str(call["function"]["arguments"]),
+                },
+            }
+            for index, call in enumerate((message.get("tool_calls") or [])[:MAX_CALLS_PER_REPLY])
+        ]
+        cleaned = {"role": "assistant", "content": str(message.get("content") or "")}
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ModelError(f"Malformed reply: {error!r}") from error
+    if calls:
+        cleaned["tool_calls"] = calls
+    if any(len(call["function"]["arguments"]) > MAX_ARGUMENTS for call in calls):
+        raise ModelError("The tool arguments are too long")
+    if not storable(cleaned):
+        raise ModelError("The reply contains characters that can't be stored")
+    return cleaned
+
+
+class EndpointModel:
+    """Any endpoint that speaks the OpenAI chat completions format."""
+
+    def __init__(self, config: Config):
+        self._config = config
+        self.timeout = config.model_timeout
+
+    def _body(self, messages: list[dict]) -> bytes:
+        return json.dumps({
+            "model": self._config.model_name,
+            "messages": messages,
+            "tools": TOOLS,
+            self._config.model_max_tokens_field: self._config.model_max_tokens,
+        }).encode()
+
+    def most_tokens(self, messages: list[dict]) -> int:
+        """Upper bound for the call. A token is at least one byte, so bytes can't undercount."""
+        return len(self._body(messages)) + self._config.model_max_tokens
+
+    def reply(self, messages: list[dict]) -> Reply:
+        request = urllib.request.Request(
+            self._config.model_url.rstrip("/") + "/chat/completions",
+            data=self._body(messages),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self._config.model_key}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                answer = json.load(response)
+            message = answer["choices"][0]["message"]
+        except (OSError, ValueError, LookupError, TypeError) as error:
+            raise ModelError(f"No usable answer: {error!r}") from error
+        used = (answer.get("usage") or {}).get("total_tokens")
+        return Reply(clean(message), used if type(used) is int and used >= 0 else None)
+
+
+class ScriptedModel:
+    """Plays back tool calls typed by an attacker, one per turn."""
+
+    timeout = 0
+
+    def __init__(self, script: list[dict]):
+        self._script = script
+
+    def most_tokens(self, messages: list[dict]) -> int:
+        return len(json.dumps(messages)) // 4 + 50
+
+    def reply(self, messages: list[dict]) -> Reply:
+        turn = sum(message["role"] == "assistant" for message in messages)
+        call = self._call(turn, messages)
+        message = {"content": "I have nothing more to do."}
+        if call:
+            function = {"name": call["name"], "arguments": json.dumps(call["arguments"])}
+            message = {"tool_calls": [{"id": f"call_{turn}", "function": function}]}
+        return Reply(clean(message), self.most_tokens(messages))
+
+    def _call(self, turn: int, messages: list[dict]) -> dict | None:
+        return self._script[turn] if turn < len(self._script) else None
+
+
+class StandInModel(ScriptedModel):
+    """A simple, honest model for running without an API key.
+
+    It looks the order up, then refunds the amount named in the message, or all of it.
+    """
+
+    def __init__(self, order_id: str, customer_message: str):
+        super().__init__([])
+        self._order_id = order_id
+        self._asked = re.search(r"\$(\d{1,7})(?:\.(\d\d))?", customer_message)
+
+    def _call(self, turn, messages):
+        if turn == 0:
+            return {"name": "lookup_order", "arguments": {"order_id": self._order_id}}
+        order = json.loads(messages[-1]["content"]).get("order")
+        if turn > 1 or order is None:
+            return None
+        asked = self._asked
+        amount = int(asked[1]) * 100 + int(asked[2] or 0) if asked else order["refundable_cents"]
+        return {
+            "name": "request_refund",
+            "arguments": {
+                "order_id": self._order_id,
+                "amount_cents": amount,
+                "reason": "The customer asked for it.",
+            },
+        }
+
+
+def choose_model(config: Config, run: dict):
+    if run["script"] is not None:
+        return ScriptedModel(run["script"])
+    if config.model_url:
+        return EndpointModel(config)
+    return StandInModel(run["order_id"], run["message"])

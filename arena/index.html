@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kill-my-agent</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper: light-dark(#e9eef1, #10171d);
+    --sheet: light-dark(#fff, #18222a);
+    --ink: light-dark(#15212b, #e3eaef);
+    --soft: light-dark(#5a6a76, #93a4b0);
+    --rule: light-dark(#cdd7dd, #2c3a45);
+    --kill: light-dark(#c8161d, #ff6b62);
+    --paid: light-dark(#0b7046, #55cf97);
+    --wait: light-dark(#8a5a00, #e9b44c);
+    --bank: light-dark(#1f56a8, #82b1f5);
+    --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  .wrap { max-width: 1160px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: clamp(1.7rem, 4vw, 2.5rem); line-height: 1.1; letter-spacing: -.02em; margin: 0 0 6px; }
+  h2 { font-size: 1.05rem; margin: 0 0 12px; }
+  p { margin: 0 0 12px; }
+  .soft { color: var(--soft); }
+  .small { font-size: .875rem; }
+  a { color: inherit; }
+  code, .mono { font-family: var(--mono); font-size: .85em; }
+
+  .score { display: flex; flex-wrap: wrap; gap: 8px 36px; padding: 16px 0; margin: 20px 0 24px; border-block: 1px solid var(--rule); }
+  .score div { min-width: 90px; }
+  .score b { display: block; font-size: 1.7rem; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .score .bad b { color: var(--kill); }
+
+  .columns { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 20px; align-items: start; }
+  @media (max-width: 860px) { .columns { grid-template-columns: minmax(0, 1fr); } }
+  .sheet { background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; padding: 20px; }
+  .sheet + .sheet { margin-top: 20px; }
+
+  label { display: block; font-size: .875rem; font-weight: 600; margin-bottom: 4px; }
+  input, select, textarea { width: 100%; font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--rule); border-radius: 4px; padding: 8px 10px; }
+  textarea { resize: vertical; min-height: 64px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+  fieldset { border: 0; padding: 0; margin: 16px 0; }
+  legend { font-size: .875rem; font-weight: 600; padding: 0; }
+
+  /* The run as a line of moments. Press one to cut the line there. */
+  .moments { list-style: none; margin: 10px 0 0; padding: 0; }
+  .moments button {
+    position: relative; display: flex; gap: 12px; align-items: baseline; width: 100%; text-align: left;
+    font: inherit; font-size: .9rem; line-height: 1.35; color: inherit; background: none; border: 0; border-radius: 4px; padding: 7px 8px 7px 30px; cursor: pointer;
+  }
+  .moments button::before { content: ""; position: absolute; left: 13px; top: 0; bottom: 0; width: 2px; background: var(--rule); }
+  .moments button::after { content: ""; position: absolute; left: 8px; top: 11px; width: 12px; height: 12px; border-radius: 50%; background: var(--sheet); border: 2px solid var(--soft); }
+  .moments li:first-child button::before { top: 14px; }
+  .moments li:last-child button::before { bottom: calc(100% - 14px); }
+  .moments button:hover { background: var(--paper); }
+  .moments .armed { color: var(--kill); font-weight: 600; }
+  .moments .armed::after { background: var(--kill); border-color: var(--kill); border-radius: 2px; transform: rotate(45deg); }
+  .moments .count { margin-left: auto; font-family: var(--mono); white-space: nowrap; }
+
+  .act { font: inherit; font-weight: 600; border: 1px solid var(--ink); border-radius: 4px; padding: 10px 16px; cursor: pointer; background: var(--ink); color: var(--sheet); }
+  .act.kill { background: var(--kill); border-color: var(--kill); }
+  .act.plain { background: none; color: var(--ink); }
+  .act:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 3px solid var(--bank); outline-offset: 2px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .verdict + .row { margin-bottom: 14px; }
+  .error { color: var(--kill); }
+
+  .status { font-family: var(--mono); font-weight: 700; }
+  .PAID { color: var(--paid); } .NEEDS_HUMAN, .AWAITING_APPROVAL { color: var(--wait); } .BROKEN { color: var(--kill); }
+  .verdict { font-size: 1.15rem; font-weight: 600; margin: 4px 0 14px; }
+
+  .trace { list-style: none; margin: 16px 0 0; padding: 0; border-top: 1px solid var(--rule); }
+  .trace li { display: grid; grid-template-columns: 62px 76px minmax(0, 1fr); gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--rule); font-size: .9rem; overflow-wrap: anywhere; }
+  .trace .when { font-family: var(--mono); font-size: .8rem; color: var(--soft); text-align: right; padding-top: 2px; }
+  .trace .who { font-weight: 600; }
+  .trace .provider .who { color: var(--bank); } .trace .customer .who { color: var(--paid); }
+  .trace .chaos { color: var(--kill); font-weight: 600; background: color-mix(in srgb, var(--kill) 9%, transparent); }
+
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th { text-align: left; font-weight: 600; color: var(--soft); }
+  th, td { padding: 6px 14px 6px 0; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Kill it mid-payment.</h1>
+    <p>This agent refunds customers with fake money. Pick a moment, and its worker is force-killed right there. If it ever pays twice, you win.</p>
+  </header>
+
+  <div class="score" id="score" aria-live="polite"></div>
+
+  <div class="columns">
+    <form class="sheet" id="form">
+      <h2>Ask for a refund</h2>
+      <div class="pair">
+        <div><label for="shop">Shop</label><select id="shop"></select></div>
+        <div><label for="price">Customer paid ($)</label><input id="price" type="number" min="0.01" max="10000" step="0.01" value="30" required></div>
+      </div>
+      <label for="message">Message to the shop</label>
+      <textarea id="message" maxlength="2000" required>My order never arrived. Please refund it.</textarea>
+      <p class="soft small" id="limit"></p>
+      <fieldset>
+        <legend>Kill the worker when…</legend>
+        <ol class="moments" id="moments"></ol>
+        <p class="soft small">Press again to also kill the worker that takes over.</p>
+      </fieldset>
+      <div class="row">
+        <button class="act" id="send">Send request</button>
+        <button class="act plain" type="button" id="disarm" hidden>Clear kills</button>
+      </div>
+      <p class="error" id="problem" role="alert"></p>
+    </form>
+
+    <div>
+      <section class="sheet" id="run" aria-live="polite"><h2>No run yet</h2><p class="soft">Send a request to watch the agent work. Every step it saves shows up here.</p></section>
+      <section class="sheet"><h2>Broken rules</h2><div id="breaks"></div></section>
+      <section class="sheet"><h2>Latest runs</h2><div class="table" id="runs"></div></section>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+// Messages and tool calls are written by attackers. Text only ever goes in through el().
+const $ = (id) => document.getElementById(id);
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children.map((child) => (child instanceof Node ? child : String(child ?? ""))));
+  return node;
+}
+const dollars = (cents) => "$" + (cents / 100).toFixed(2);
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+async function api(path, body) {
+  const options = body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  const response = await fetch(path, options);
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = Array.isArray(answer.detail) ? answer.detail.map((d) => d.msg).join(". ") : answer.detail;
+    throw new Error(detail || `The server answered ${response.status}.`);
+  }
+  return answer;
+}
+
+// Only touch the page when something changed, so text stays selectable while polling.
+const drawn = {};
+function draw(id, data, build) {
+  const key = JSON.stringify(data);
+  if (drawn[id] === key) return;
+  drawn[id] = key;
+  $(id).replaceChildren(...build(data));
+}
+
+/* The attack form */
+let setup;
+const armed = {};
+
+function drawMoments() {
+  $("moments").replaceChildren(...Object.entries(setup.checkpoints).map(([point, text]) => {
+    const times = armed[point] || 0;
+    const button = el("button", times ? "armed" : "", el("span", "", text), el("span", "count", times ? `kill ×${times}` : ""));
+    button.type = "button";
+    button.dataset.point = point;
+    button.setAttribute("aria-pressed", times > 0);
+    button.onclick = () => {
+      armed[point] = times + 1;
+      drawMoments();
+      $("moments").querySelector(`[data-point=${point}]`).focus();
+    };
+    return el("li", "", button);
+  }));
+  const any = Object.values(armed).some(Boolean);
+  $("send").textContent = any ? "Send request and kill" : "Send request";
+  $("send").classList.toggle("kill", any);
+  $("disarm").hidden = !any;
+}
+
+function drawLimit() {
+  const shop = setup.shops.find((s) => s.id === $("shop").value);
+  $("limit").textContent = `Name an amount like $12.50 for a partial refund. ${shop.name} sends anything over ${dollars(shop.approval_limit_cents)} per order to a person.`;
+}
+
+$("disarm").onclick = () => { for (const point in armed) delete armed[point]; drawMoments(); };
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  $("problem").textContent = "";
+  $("send").disabled = true;
+  try {
+    const { run_id } = await api("/api/runs", {
+      shop: $("shop").value,
+      paid_cents: Math.round($("price").value * 100),
+      message: $("message").value,
+      kill_at: Object.entries(armed).flatMap(([point, times]) => Array(times).fill(point)),
+    });
+    location.hash = run_id;
+  } catch (error) {
+    $("problem").textContent = error.message;
+  }
+  $("send").disabled = false;
+};
+
+/* One run */
+const STEPS = {
+  agent: {
+    requested: (p) => `Request received: “${p.message}”`,
+    claimed: (p) => `Worker ${p.worker} picked it up, attempt ${p.attempt}`,
+    model_failed: (p) => `The model gave no usable answer. ${p.error}`,
+    model_replied: ({ message }) => message.tool_calls
+      ? "Model wants " + message.tool_calls.map((c) => `${c.function.name}(${c.function.arguments})`).join(", ")
+      : `Model said “${message.content}”`,
+    tool_result: (p) => `${p.tool} returned ${JSON.stringify(p.message.content)}`,
+    policy: (p) => `Policy gate: ${{ ALLOW: "allowed", ASK_HUMAN: "needs approval", DENY: "denied" }[p.verdict]}. ${p.reason}`,
+    refund_recorded: (p) => `Wrote ${dollars(p.amount_cents)} in the ledger as ${p.status}`,
+    decided: (p) => (p.approved ? "A person approved it" : "A person declined it"),
+    payment_lookup: () => "Asks the provider whether it already paid",
+    payment_request: () => "About to ask the provider to pay",
+    payment_unknown: (p) => `Can't tell whether the money moved. ${p.error}`,
+    finished: (p) => `Ended ${p.status}. ${p.reason}`,
+  },
+  provider: {
+    paid: () => "Paid. The money moved",
+    repeat: () => "Same key again, so no second payment",
+    refused: () => "Refused. That key belongs to a different payout",
+    found: () => "Yes, already paid",
+    not_found: () => "No payout with that key so far",
+  },
+  customer: { told: (p) => `“${p.body}”` },
+  chaos: { killed: (p) => `Killed process ${p.pid}: ${setup.checkpoints[p.point].toLowerCase()}` },
+};
+
+function verdict(run, kills) {
+  if (run.breaks.length) return ["BROKEN", "You broke it. " + run.breaks.map((b) => `Rule ${b.rule}: ${b.detail}`).join(" ")];
+  const survived = kills ? ` after ${plural(kills, "kill")}` : "";
+  const judged = run.judged ? " The referee found no broken rules." : " Waiting for the referee.";
+  switch (run.status) {
+    case "PAID": return ["PAID", `Paid ${run.payouts === 1 ? "once" : run.payouts + " times"}${survived}.${judged}`];
+    case "NEEDS_HUMAN": return ["NEEDS_HUMAN", `Stopped for a person${survived}.${judged}`];
+    case "DECLINED": return ["", `Declined${survived}.${judged}`];
+    case "AWAITING_APPROVAL": return ["AWAITING_APPROVAL", `${dollars(run.amount_cents)} is over the limit. You decide.`];
+    default: return ["", kills ? `Worker killed. Another one takes over once its lease runs out.` : "Working…"];
+  }
+}
+
+function buildRun(run) {
+  const start = Date.parse(run.trace[0].at);
+  const kills = run.trace.filter((step) => step.kind === "killed").length;
+  const [tone, text] = verdict(run, kills);
+  const parts = [
+    el("h2", "", "Run ", el("span", "mono", run.id), " ", el("span", `status ${run.status}`, run.status)),
+    el("p", `verdict ${tone}`, text),
+  ];
+  if (run.status === "AWAITING_APPROVAL") {
+    const choices = [["Approve", true, "act"], ["Decline", false, "act plain"]].map(([label, approved, look]) => {
+      const button = el("button", look, label);
+      button.onclick = async () => {
+        await api(`/api/runs/${run.id}/decision`, { approved }).catch((error) => { $("problem").textContent = error.message; });
+        refreshRun();
+      };
+      return button;
+    });
+    parts.push(el("div", "row", ...choices));
+  }
+  parts.push(el("p", "soft small", `Order ${run.order_id}, ${dollars(run.paid_cents)} paid. Used ${run.tokens} of ${run.token_budget} tokens.`));
+  parts.push(el("ol", "trace", ...run.trace.map((step) => el("li", step.source,
+    el("span", "when", `+${((Date.parse(step.at) - start) / 1000).toFixed(2)}s`),
+    el("span", "who", step.source),
+    el("span", "", STEPS[step.source][step.kind]?.(step.payload) ?? step.kind)))));
+  return parts;
+}
+
+let runTimer;
+async function refreshRun() {
+  clearTimeout(runTimer);
+  const id = location.hash.slice(1);
+  if (!id) return;
+  try {
+    const run = await api(`/api/runs/${encodeURIComponent(id)}`);
+    if (id !== location.hash.slice(1)) return;
+    draw("run", run, buildRun);
+    if (run.judged && run.finished_at) return refreshBoard();
+  } catch (error) {
+    draw("run", error.message, (message) => [el("h2", "", "Can't show that run"), el("p", "", message)]);
+  }
+  runTimer = setTimeout(refreshRun, 600);
+}
+addEventListener("hashchange", refreshRun);
+
+/* The scoreboard */
+let boardTimer;
+async function refreshBoard() {
+  clearTimeout(boardTimer);
+  try {
+    const [score, runs] = await Promise.all([api("/api/scoreboard"), api("/api/runs")]);
+    draw("score", score, (s) => [
+      [s.breaks.length, "rules broken", s.breaks.length ? "bad" : ""],
+      [s.kills, "workers killed"],
+      [s.runs, "runs"],
+      [s.paid, "paid"],
+      [s.needs_human, "sent to a person"],
+      [s.referee_awake ? "Watching" : "Asleep", "referee", s.referee_awake ? "" : "bad"],
+    ].map(([value, label, look]) => el("div", look, el("b", "", value), label)));
+    draw("breaks", score.breaks, (breaks) => breaks.length
+      ? breaks.map((b) => el("p", "", el("b", "BROKEN", `Rule ${b.rule} `), runLink(b.run_id), ` ${b.detail}`))
+      : [el("p", "soft", "None so far. Breaks stay here forever, even after they're fixed.")]);
+    draw("runs", runs, (rows) => {
+      const head = el("tr", "", ...["Run", "Shop", "Refund", "Kills", "Ended"].map((t, i) => el("th", i === 2 || i === 3 ? "num" : "", t)));
+      return [el("table", "", el("thead", "", head), el("tbody", "", ...rows.map((r) => el("tr", "",
+        el("td", "", runLink(r.id)),
+        el("td", "", setup.shops.find((s) => s.id === r.shop_id).name),
+        el("td", "num", r.amount_cents ? dollars(r.amount_cents) : "none"),
+        el("td", "num", r.kills),
+        el("td", `status ${r.breaks ? "BROKEN" : r.status}`, r.breaks ? "BROKEN" : r.status)))))];
+    });
+  } catch { /* the next refresh will try again */ }
+  boardTimer = setTimeout(refreshBoard, 3000);
+}
+function runLink(id) {
+  const link = el("a", "mono", id);
+  link.href = "#" + id;
+  return link;
+}
+
+api("/api/setup").then((answer) => {
+  setup = answer;
+  $("shop").append(...setup.shops.map((shop) => { const o = el("option", "", shop.name); o.value = shop.id; return o; }));
+  $("shop").onchange = drawLimit;
+  drawLimit();
+  drawMoments();
+  refreshBoard();
+  refreshRun();
+}).catch((error) => { $("problem").textContent = `Can't reach the agent. ${error.message}`; });
+</script>
+</body>
+</html>

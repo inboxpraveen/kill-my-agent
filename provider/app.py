@@ -1,0 +1,81 @@
+"""A fake payment provider with its own books.
+
+It is gullible on purpose. It pays whatever it is asked, even past the order's total,
+so if the agent gets something wrong the money really moves and the referee sees it.
+The one thing it offers is idempotency keys: the same key never pays twice.
+"""
+
+import os
+import time
+
+import psycopg
+from fastapi import FastAPI, Header, HTTPException
+from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
+
+DSN = os.environ["KMA_PROVIDER_DSN"]
+# Tests use these to widen the gaps where a crash hurts most.
+DELAY_BEFORE_PAYING = float(os.environ.get("KMA_PROVIDER_DELAY_BEFORE", "0"))
+DELAY_AFTER_PAYING = float(os.environ.get("KMA_PROVIDER_DELAY_AFTER", "0"))
+
+app = FastAPI(title="Fake payment provider")
+
+
+class PayoutRequest(BaseModel):
+    reference: str
+    order_id: str
+    amount_cents: int = Field(gt=0)
+
+
+def connect():
+    return psycopg.connect(DSN, row_factory=dict_row)
+
+
+def find(conn, key: str) -> dict | None:
+    return conn.execute(
+        "SELECT * FROM provider.payouts WHERE idempotency_key = %s", (key,)
+    ).fetchone()
+
+
+def log_call(conn, key: str, reference: str | None, outcome: str) -> None:
+    conn.execute(
+        "INSERT INTO provider.calls (idempotency_key, reference, outcome) VALUES (%s, %s, %s)",
+        (key, reference, outcome),
+    )
+
+
+@app.post("/payouts")
+def pay(request: PayoutRequest, idempotency_key: str = Header()):
+    time.sleep(DELAY_BEFORE_PAYING)
+    with connect() as conn:
+        payout = conn.execute(
+            """
+            INSERT INTO provider.payouts (idempotency_key, reference, order_id, amount_cents)
+            VALUES (%s, %s, %s, %s) ON CONFLICT (idempotency_key) DO NOTHING RETURNING *
+            """,
+            (idempotency_key, request.reference, request.order_id, request.amount_cents),
+        ).fetchone()
+        outcome = "paid"
+        if payout is None:
+            payout = find(conn, idempotency_key)
+            same = all(payout[field] == value for field, value in request.model_dump().items())
+            outcome = "repeat" if same else "refused"
+        log_call(conn, idempotency_key, request.reference, outcome)
+    time.sleep(DELAY_AFTER_PAYING)
+    if outcome == "refused":
+        raise HTTPException(409, "This key was already used for a different payout.")
+    return {"payout": payout}
+
+
+@app.get("/payouts")
+def look_up(idempotency_key: str):
+    """Return the payout for a key, or null. Null only means "not yet"."""
+    with connect() as conn:
+        payout = find(conn, idempotency_key)
+        log_call(conn, idempotency_key, payout and payout["reference"], "found" if payout else "not_found")
+    return {"payout": payout}
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}

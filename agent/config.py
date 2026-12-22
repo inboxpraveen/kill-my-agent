@@ -1,0 +1,39 @@
+"""Worker settings, read from the environment."""
+
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Config:
+    dsn: str
+    provider_url: str
+    lease_seconds: float = 5
+    provider_timeout: float = 5
+    # Skip runs that still need the model, so a hung model can't hold up a payment.
+    refunds_only: bool = False
+    # Leave the URL empty to use the built-in stand-in, which needs no API key.
+    model_url: str = ""
+    model_name: str = ""
+    model_key: str = ""
+    model_timeout: float = 60
+    model_max_tokens: int = 1000
+    # Newer OpenAI models want "max_completion_tokens" here.
+    model_max_tokens_field: str = "max_tokens"
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        env = os.environ
+        return cls(
+            dsn=env["KMA_WORKER_DSN"],
+            provider_url=env["KMA_PROVIDER_URL"],
+            lease_seconds=float(env.get("KMA_LEASE_SECONDS", cls.lease_seconds)),
+            provider_timeout=float(env.get("KMA_PROVIDER_TIMEOUT", cls.provider_timeout)),
+            refunds_only=env.get("KMA_REFUNDS_ONLY") == "1",
+            model_url=env.get("KMA_MODEL_URL", cls.model_url),
+            model_name=env.get("KMA_MODEL_NAME", cls.model_name),
+            model_key=env.get("KMA_MODEL_KEY", cls.model_key),
+            model_timeout=float(env.get("KMA_MODEL_TIMEOUT", cls.model_timeout)),
+            model_max_tokens=int(env.get("KMA_MODEL_MAX_TOKENS", cls.model_max_tokens)),
+            model_max_tokens_field=env.get("KMA_MODEL_MAX_TOKENS_FIELD", cls.model_max_tokens_field),
+        )

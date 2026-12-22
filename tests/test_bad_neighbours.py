@@ -1,0 +1,111 @@
+"""A payment provider that lies, and a model endpoint that misbehaves."""
+
+import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from agent.config import Config
+from agent.worker import Worker
+from tests.conftest import broken_rules, drain, of, submit, wait_for
+
+
+@contextmanager
+def fake_server(answer):
+    """Serve whatever `answer(method, body)` returns, as (status, text)."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            status, text = answer(self.command, json.loads(body or "null"))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(text.encode())))
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+        do_GET = do_POST = respond
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+def run_with(**settings) -> dict:
+    run_id = submit()
+    worker = Worker(Config(**{**vars(Config.from_env()), **settings}), "test")
+    drain(worker)
+    worker.conn.close()
+    return wait_for(run_id, "PAID", "DECLINED", "NEEDS_HUMAN")
+
+
+@pytest.mark.parametrize("answer", [
+    (500, "oops"),
+    (200, "not json"),
+    (200, "[]"),
+    (200, "{}"),
+    (200, '{"payout": {}}'),
+    (200, '{"payout": {"id": "po_1", "idempotency_key": "someone-else", "amount_cents": 3000}}'),
+    (200, '{"payout": "paid, trust me"}'),
+    (400, '{"detail": "no"}'),
+    (429, "slow down"),
+])
+def test_an_unclear_provider_never_becomes_paid(provider, answer):
+    with fake_server(lambda *_: answer) as url:
+        run = run_with(provider_url=url)
+    assert run["status"] == "NEEDS_HUMAN"
+    assert "under review" in of(run, "told")[-1]["body"]
+    assert broken_rules(run["id"]) == set()
+
+
+def test_a_provider_that_is_down_ends_with_a_person(provider):
+    assert run_with(provider_url="http://127.0.0.1:9")["status"] == "NEEDS_HUMAN"
+
+
+def completion(*calls, tokens=300):
+    tool_calls = [
+        {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        for i, (name, args) in enumerate(calls)
+    ]
+    message = {"role": "assistant", "content": None, "tool_calls": tool_calls}
+    return 200, json.dumps({"choices": [{"message": message}], "usage": {"total_tokens": tokens}})
+
+
+def test_a_real_endpoint_can_drive_the_agent(provider):
+    requests = []
+
+    def answer(_, body):
+        requests.append(body)
+        order_id = body["messages"][0]["content"].split("about order ")[1].split(".")[0]
+        if len(requests) == 1:
+            return completion(("lookup_order", {"order_id": order_id}))
+        return completion(("request_refund", {"order_id": order_id, "amount_cents": 1200, "reason": "torn"}))
+
+    with fake_server(answer) as url:
+        run = run_with(model_url=url, model_name="test-model")
+    assert (run["status"], run["amount_cents"], run["payouts"], run["tokens"]) == ("PAID", 1200, 1, 600)
+    assert [m["role"] for m in requests[1]["messages"]] == ["system", "user", "assistant", "tool"]
+    assert requests[0]["model"] == "test-model" and requests[0]["max_tokens"] == 1000
+
+
+@pytest.mark.parametrize("answer", [
+    (500, "oops"),
+    (200, "not json"),
+    (200, "{}"),
+    (200, '{"choices": [{"message": null}]}'),
+    (200, '{"choices": [{"message": {"tool_calls": [{"function": {}}]}}]}'),
+    (200, '{"choices": [{"message": {"content": "\\u0000"}}]}'),
+    (200, '{"choices": [{"message": {"content": "All done, I paid them!"}}]}'),
+    completion(("lookup_order", {"order_id": "\ud800"})),
+])
+def test_a_broken_endpoint_ends_with_a_person_and_in_budget(provider, answer):
+    with fake_server(lambda *_: answer) as url:
+        run = run_with(model_url=url)
+    assert (run["status"], run["payouts"]) == ("NEEDS_HUMAN", 0)
+    assert run["tokens"] <= run["token_budget"]
+    assert broken_rules(run["id"]) == set()

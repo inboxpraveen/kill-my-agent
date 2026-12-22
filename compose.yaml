@@ -1,0 +1,61 @@
+name: kill-my-agent
+
+x-app: &app
+  build: { context: ., target: app }
+  init: true
+  restart: unless-stopped
+  depends_on:
+    db: { condition: service_healthy }
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: kma
+      POSTGRES_PASSWORD: postgres
+    # Localhost only. The passwords in db/01_roles.sql are not secret.
+    ports: ["127.0.0.1:5544:5432"]
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP, because the server used during first setup only listens on a socket.
+      test: pg_isready -h 127.0.0.1 -U postgres -d kma
+      interval: 1s
+      retries: 60
+
+  provider:
+    <<: *app
+    command: uvicorn provider.app:app --host 0.0.0.0 --port 8001 --no-access-log
+    environment:
+      KMA_PROVIDER_DSN: postgresql://kma_provider:provider@db/kma
+
+  workers:
+    <<: *app
+    command: python -m chaos.supervisor
+    environment:
+      KMA_WORKERS: 2
+      KMA_WORKER_DSN: postgresql://kma_worker:worker@db/kma
+      KMA_CHAOS_DSN: postgresql://kma_chaos:chaos@db/kma
+      KMA_PROVIDER_URL: http://provider:8001
+      # Set these in .env to use a real model instead of the built-in stand-in.
+      KMA_MODEL_URL: ${KMA_MODEL_URL:-}
+      KMA_MODEL_NAME: ${KMA_MODEL_NAME:-}
+      KMA_MODEL_KEY: ${KMA_MODEL_KEY:-}
+      KMA_MODEL_MAX_TOKENS_FIELD: ${KMA_MODEL_MAX_TOKENS_FIELD:-max_tokens}
+
+  referee:
+    <<: *app
+    build: { context: ., target: referee }
+    environment:
+      KMA_REFEREE_DSN: postgresql://kma_referee:referee@db/kma
+
+  api:
+    <<: *app
+    command: uvicorn api.app:app --host 0.0.0.0 --port 8000 --no-access-log
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      KMA_API_DSN: postgresql://kma_api:api@db/kma
+
+volumes:
+  data:

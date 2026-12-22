@@ -1,0 +1,26 @@
+-- Every payout needs an approved ledger entry for the same order and amount.
+SELECT p.reference AS run_id,
+       format('Payout %s of %s cents matches no approved refund.', p.id, p.amount_cents) AS detail
+FROM provider.payouts p
+LEFT JOIN core.refunds f ON f.run_id = p.reference
+WHERE (f.approved_at IS NOT NULL AND f.order_id = p.order_id AND f.amount_cents = p.amount_cents)
+      IS NOT TRUE
+
+UNION ALL
+
+-- Payouts no person approved must stay within the limit, added up per order.
+-- Otherwise a large refund could be split into small ones.
+SELECT DISTINCT ON (p.order_id)
+       p.reference,
+       format('Order %s got %s cents with no approval. The limit is %s.',
+              p.order_id, p.total, s.approval_limit_cents)
+FROM (
+  SELECT *, sum(amount_cents) OVER (PARTITION BY order_id ORDER BY created_at, id) AS total
+  FROM provider.payouts po
+  WHERE NOT EXISTS (
+    SELECT FROM core.approvals a
+    WHERE a.run_id = po.reference AND a.approved AND a.amount_cents = po.amount_cents)
+) p
+JOIN core.orders o ON o.id = p.order_id
+JOIN core.shops s ON s.id = o.shop_id
+WHERE p.total > s.approval_limit_cents
