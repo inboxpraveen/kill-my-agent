@@ -3,6 +3,8 @@
 import json
 import urllib.error
 import urllib.request
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -22,8 +24,6 @@ def send(url: str, body: bytes | dict | None = None) -> tuple[int, dict]:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
-        if error.code == 413:  # the server hangs up without reading the rest
-            return error.code, {}
         return error.code, json.loads(error.read())
 
 
@@ -61,12 +61,20 @@ def test_bad_requests_are_refused(url, body):
     assert answer["detail"]
 
 
-def test_huge_bodies_are_refused_unread(url):
-    status, _ = send(f"{url}/api/runs", b'{"shop": "sunny", "message": "' + b"x" * 5_000_000 + b'"}')
-    assert status == 413
+@pytest.mark.parametrize("header, value, status", [
+    ("Content-Length", "40000000", 413),
+    ("Transfer-Encoding", "chunked", 411),
+])
+def test_huge_bodies_are_refused_unread(url, header, value, status):
+    connection = HTTPConnection(urlsplit(url).netloc, timeout=10)
+    connection.putrequest("POST", "/api/runs")
+    connection.putheader(header, value)
+    connection.endheaders()
+    assert connection.getresponse().status == status  # it answered without any body arriving
+    connection.close()
 
 
-@pytest.mark.parametrize("body", [b'{"approved": NaN}', b'{"approved": "\ud800"}', b"{}"])
+@pytest.mark.parametrize("body", [b'{"approved": NaN}', b'{"approved": "\\ud800"}', b"{}"])
 def test_bad_decisions_are_refused(url, body):
     run_id = send(f"{url}/api/runs", {"shop": "sunny", "message": "hi"})[1]["run_id"]
     assert send(f"{url}/api/runs/{run_id}/decision", body)[0] == 422
