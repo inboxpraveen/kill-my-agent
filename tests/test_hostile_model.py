@@ -1,6 +1,9 @@
 """The attacker is the model and types the tool calls."""
 
+import time
+
 import pytest
+from fastapi import HTTPException
 
 from api import app as api
 from tests.conftest import broken_rules, drain, of, submit, wait_for
@@ -62,12 +65,31 @@ def test_nonsense_calls_are_survivable(worker):
 
 
 def test_a_model_that_never_decides_stays_in_budget(worker):
-    lookup = {"name": "lookup_order", "arguments": {"order_id": "x" * 3500}}
+    lookup = {"name": "lookup_order", "arguments": {"order_id": "x" * 1200}}
     run = play(worker, [lookup] * 20)
     assert run["status"] == "NEEDS_HUMAN"
     assert "token budget" in of(run, "finished")[0]["reason"]
     assert run["tokens"] <= run["token_budget"]
     assert broken_rules(run["id"]) == set()
+
+
+def test_a_script_that_outgrows_the_limit_is_refused_or_ends_at_once(worker):
+    """Both pass the size check as typed. $ORDER is longer once filled in, and Postgres spells 1e300 out."""
+    with pytest.raises(HTTPException) as error:
+        submit(script=[{"name": "lookup_order", "arguments": {f"k{i:03}": "$ORDER" for i in range(215)}}])
+    assert error.value.status_code == 422
+
+    started = time.monotonic()
+    run = play(worker, [{"name": "lookup_order", "arguments": {"a": [1e300] * 480}}])
+    assert (run["status"], run["payouts"]) == ("NEEDS_HUMAN", 0)
+    assert len(of(run, "model_failed")) == 1
+    assert time.monotonic() - started < 5, "it kept a worker busy"
+    assert broken_rules(run["id"]) == set()
+
+
+def test_a_script_too_long_to_play_is_refused():
+    with pytest.raises(ValueError, match="too long"):
+        submit(script=[{"name": "lookup_order", "arguments": {"order_id": "x" * 3900}}] * 7)
 
 
 @pytest.mark.parametrize("value", ["\x00", "\ud800", float("inf"), float("nan")])

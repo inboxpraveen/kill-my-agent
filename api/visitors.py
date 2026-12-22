@@ -16,8 +16,9 @@ OPERATOR_KEY = os.environ.get("KMA_OPERATOR_KEY", "")
 if PUBLIC and len(OPERATOR_KEY) < 20:
     raise SystemExit("Set KMA_OPERATOR_KEY to at least 20 random characters before going public.")
 
-READS_PER_MINUTE = 600  # the page alone makes about 140
-WRITES_PER_MINUTE = 10
+# How many seconds, and how many requests in that time.
+READS = [(60, 2000)]  # one open page makes about 140, and a whole office can share an address
+WRITES = [(60, 10), (86400, 300)]
 
 
 def is_operator(request: Request) -> bool:
@@ -44,19 +45,27 @@ def address(request: Request) -> str:
 
 
 class RateLimit:
-    """Counts requests per visitor for a minute, then forgets everybody."""
+    """Counts requests per visitor for a while, then forgets everybody and starts again."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._minute = 0
-        self._counts = Counter()
+        self._windows = {}
+
+    def _counts(self, kind: str, seconds: int) -> Counter:
+        now = int(time.monotonic() // seconds)
+        started, counts = self._windows.get((kind, seconds), (None, None))
+        if started != now:
+            counts = Counter()
+            self._windows[kind, seconds] = now, counts
+        return counts
 
     def allows(self, request: Request) -> bool:
-        writes = request.method == "POST"
+        kind, limits = ("write", WRITES) if request.method == "POST" else ("read", READS)
+        who = address(request)
         with self._lock:
-            minute = int(time.monotonic() // 60)
-            if minute != self._minute:
-                self._minute, self._counts = minute, Counter()
-            who = (address(request), writes)
-            self._counts[who] += 1
-            return self._counts[who] <= (WRITES_PER_MINUTE if writes else READS_PER_MINUTE)
+            counted = [self._counts(kind, seconds) for seconds, _ in limits]
+            if any(counts[who] >= most for counts, (_, most) in zip(counted, limits, strict=True)):
+                return False
+            for counts in counted:
+                counts[who] += 1
+            return True

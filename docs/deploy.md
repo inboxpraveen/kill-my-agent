@@ -1,6 +1,6 @@
 # Putting the arena online
 
-One small server is enough: 1 CPU and 2 GB of memory, with Docker installed. You also need a domain whose DNS record points at it. Open ports 80 and 443, and SSH for yourself. Nothing else.
+One small server is enough: 1 CPU, 2 GB of memory and 40 GB of disk, with Docker installed. You also need a domain with an A record that points at it. Leave out an AAAA record, because the arena only listens on IPv4. Open ports 80 and 443, and SSH for yourself. Nothing else.
 
 ```bash
 git clone https://github.com/inboxpraveen/kill-my-agent && cd kill-my-agent
@@ -17,7 +17,8 @@ Start without a real model. Killing workers and being the model both work withou
 | | On your machine | Public |
 |---|---|---|
 | Approving refunds | Anyone | Only with the operator key |
-| New runs | No limit | 10 a minute per visitor, 30 waiting or running at once |
+| New runs | No limit | 10 a minute and 300 a day per visitor, 60 waiting or running at once |
+| Size of the database | No limit | New runs are refused from 2 GB on. Raise `KMA_MAX_DATABASE_GB` in `.env` if the disk has room |
 | Database and API ports | Open to your machine | Closed. Only Caddy is reachable |
 | Passwords | The defaults in this repo | Yours |
 | Real model | No total limit | 1,000,000 tokens in 24 hours, unless you change it |

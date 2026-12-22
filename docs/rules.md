@@ -36,4 +36,5 @@ referee's queries in [`referee/checks/`](../referee/checks) are the same rules a
 - **Switching every worker off gets flagged, but isn't a win.** The refund really is late, and the referee doesn't care why. Any system can be beaten by turning it off. Killing every worker that picks up a run is fair. Killing workers before they can pick anything up is the same as turning them off.
 - **A void break is still on the scoreboard**, crossed out with a public reason. Only breaks that weren't the agent's doing are voided, such as a refund that ran late because the server was off.
 - **A person finishing a `NEEDS_HUMAN` run later doesn't change how it ended.** It has to be true, like everything else a customer is told.
+- **A break can be flagged late.** The referee looks at a run within seconds of anything happening to it. Damage that leaves no trace is only found when the run's turn comes round again.
 - **Rule 6 trusts the model endpoint's own token count.** An endpoint that ignores its output limit can overshoot, and that does count as a break.

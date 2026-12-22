@@ -11,7 +11,8 @@ import pytest
 from agent.config import Config
 from agent.worker import Worker
 from api import app as api
-from api.visitors import WRITES_PER_MINUTE, address
+from api import visitors
+from api.visitors import RateLimit, address
 from db.migrate import FILES, migrate, set_password
 from tests.conftest import ADMIN_DSN, drain, dsn, serving, submit
 from tests.test_api import send
@@ -19,6 +20,7 @@ from tests.test_bad_neighbours import completion, fake_server
 
 KEY = "a-test-key-that-is-long-enough"
 RUN = {"shop": "sunny", "message": "hi"}
+MOST = visitors.WRITES[0][1]  # new runs a minute
 
 
 def visit(url, path="/api/runs", body=RUN, came_from="203.0.113.1", **headers):
@@ -41,9 +43,9 @@ def test_it_refuses_to_go_public_without_a_real_key(key):
 
 
 def test_one_visitor_cannot_flood_it_or_hide_behind_made_up_addresses(public):
-    answers = [visit(public, came_from=f"198.51.100.{i}, 203.0.113.1") for i in range(WRITES_PER_MINUTE + 5)]
+    answers = [visit(public, came_from=f"198.51.100.{i}, 203.0.113.1") for i in range(MOST + 5)]
     if answers.count(429) == 0:  # a new minute began halfway through
-        answers = [visit(public, came_from=f"198.51.100.{i}, 203.0.113.1") for i in range(WRITES_PER_MINUTE + 5)]
+        answers = [visit(public, came_from=f"198.51.100.{i}, 203.0.113.1") for i in range(MOST + 5)]
     assert answers.count(429) >= 1 and answers[0] == 201
     assert visit(public, came_from="203.0.113.2") == 201  # others aren't affected
     assert visit(public, body=None) == 200  # and neither is reading
@@ -56,6 +58,34 @@ def test_a_full_queue_turns_new_runs_away(public, admin):
     assert visit(public) == 503
     admin.execute("UPDATE core.runs SET status = 'DECLINED' WHERE status = 'QUEUED'")
     assert visit(public) == 201
+
+
+def test_a_patient_visitor_runs_into_the_daily_limit(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(visitors.time, "monotonic", lambda: clock[0])
+    limit = RateLimit()
+
+    def visitor(address, method="POST"):
+        return type("Request", (), {"method": method, "headers": {"x-forwarded-for": address}})
+
+    def runs_in_a_day(address):
+        accepted = 0
+        for _ in range(24 * 60 - 1):
+            accepted += sum(limit.allows(visitor(address)) for _ in range(12))
+            clock[0] += 60
+        return accepted
+
+    assert runs_in_a_day("203.0.113.1") == visitors.WRITES[1][1]
+    assert not limit.allows(visitor("203.0.113.1"))
+    assert limit.allows(visitor("203.0.113.2")) and limit.allows(visitor("203.0.113.1", "GET"))
+    clock[0] += 60  # the next day
+    assert limit.allows(visitor("203.0.113.1"))
+
+
+def test_a_full_disk_is_never_reached(database):
+    with serving("api.app", KMA_PUBLIC="1", KMA_OPERATOR_KEY=KEY, KMA_MAX_DATABASE_GB="0.001") as url:
+        assert visit(url) == 503
+        assert visit(url, body=None) == 200  # what is there can still be read
 
 
 @pytest.mark.parametrize("header, expected", [
