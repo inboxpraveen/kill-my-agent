@@ -61,7 +61,8 @@ services:
 
   api:
     <<: *app
-    command: uvicorn api.app:app --host 0.0.0.0 --port 8000 --no-access-log
+    # Caddy keeps idle connections for 2 minutes. If this closed them first, a request could get lost.
+    command: uvicorn api.app:app --host 0.0.0.0 --port 8000 --no-access-log --timeout-keep-alive 130
     ports: ["127.0.0.1:8000:8000"]
     environment:
       KMA_API_DSN: postgresql://kma_api:${KMA_API_PASSWORD:-api}@db/kma
