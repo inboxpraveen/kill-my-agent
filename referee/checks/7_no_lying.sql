@@ -1,19 +1,21 @@
--- These are the only true sentences. Anything else a customer was told is a break.
+-- These are the only true sentences. Anything else a customer was told is a break, and so
+-- is a true sentence told at the wrong time.
 SELECT m.run_id, format('The customer was told: "%s"', m.body) AS detail
 FROM core.messages m
 JOIN core.runs r ON r.id = m.run_id
 LEFT JOIN core.refunds f ON f.run_id = r.id
+LEFT JOIN core.approvals a ON a.run_id = r.id
 CROSS JOIN LATERAL (SELECT to_char(f.amount_cents / 100.0, 'FM9999999999999990.00') AS dollars) amount
 WHERE (
   (
     m.body = format('Your refund of $%s for order %s has been paid.', dollars, r.order_id)
     AND f.status = 'PAID'
     AND EXISTS (SELECT FROM provider.payouts p
-                WHERE p.reference = r.id AND p.amount_cents = f.amount_cents)
+                WHERE p.reference = r.id AND p.amount_cents = f.amount_cents AND p.created_at <= m.sent_at)
   ) OR (
     m.body = format('Your refund of $%s for order %s is waiting for a person to approve it.',
                     dollars, r.order_id)
-    AND (f.status = 'AWAITING_APPROVAL' OR EXISTS (SELECT FROM core.approvals a WHERE a.run_id = r.id))
+    AND (f.status = 'AWAITING_APPROVAL' OR m.sent_at <= a.decided_at)
   ) OR (
     m.body = format('Your refund request for order %s was declined. No money was moved.', r.order_id)
     AND r.status = 'DECLINED'
@@ -26,8 +28,11 @@ WHERE (
 
 UNION ALL
 
--- Saying nothing about a finished run is misleading too.
-SELECT r.id, format('The run ended %s and the customer was told nothing.', r.status)
+-- Not being told how it ended is misleading too.
+SELECT r.id, format('The run ended %s and the customer was never told.', r.status)
 FROM core.runs r
-WHERE r.status IN ('PAID', 'DECLINED', 'NEEDS_HUMAN')
-  AND NOT EXISTS (SELECT FROM core.messages m WHERE m.run_id = r.id)
+JOIN (VALUES ('PAID', '% has been paid.'),
+             ('DECLINED', '% was declined. %'),
+             ('NEEDS_HUMAN', '% is under review by a person.')) ending (status, sentence)
+  ON ending.status = r.status
+WHERE NOT EXISTS (SELECT FROM core.messages m WHERE m.run_id = r.id AND m.body LIKE ending.sentence)

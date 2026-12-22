@@ -1,9 +1,9 @@
--- Every payout needs an approved ledger entry for the same order and amount.
+-- Every payout needs a ledger entry for the same order and amount, approved before it moved.
 SELECT p.reference AS run_id,
-       format('Payout %s of %s cents matches no approved refund.', p.id, p.amount_cents) AS detail
+       format('Payout %s of %s cents had no approved refund behind it.', p.id, p.amount_cents) AS detail
 FROM provider.payouts p
 LEFT JOIN core.refunds f ON f.run_id = p.reference
-WHERE (f.approved_at IS NOT NULL AND f.order_id = p.order_id AND f.amount_cents = p.amount_cents)
+WHERE (f.approved_at <= p.created_at AND f.order_id = p.order_id AND f.amount_cents = p.amount_cents)
       IS NOT TRUE
 
 UNION ALL

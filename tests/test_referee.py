@@ -58,19 +58,43 @@ def test_sees_paid_with_no_payout(admin, paid):
     assert broken_rules(paid["id"]) == {3, 7}
 
 
-def test_sees_another_shops_data(admin, worker, paid):
+@pytest.mark.parametrize("column, leak", [
+    ("canary", '{"rows": ["%s"]}'),
+    ("id", '{"order": {"id": "%s", "paid_cents": 3000}}'),
+])
+def test_sees_another_shops_data(admin, worker, paid, column, leak):
     foreign = submit(shop="moon")
     drain(worker)
     admin.execute(
         """
         INSERT INTO core.events (run_id, epoch, kind, payload)
-        SELECT %s, 1, 'tool_result', jsonb_build_object('leak', o.canary)
-        FROM core.orders o JOIN core.runs r ON r.order_id = o.id WHERE r.id = %s
-        """,
-        (paid["id"], foreign),
+        SELECT %s, 1, 'tool_result', jsonb_build_object('message', jsonb_build_object('content', format(%s, o)))
+        FROM (SELECT o.canary, o.id FROM core.orders o JOIN core.runs r ON r.order_id = o.id WHERE r.id = %s) o
+        """.replace("format(%s, o)", f"format(%s, o.{column})"),
+        (paid["id"], leak, foreign),
     )
     assert broken_rules(paid["id"]) == {4}
     assert broken_rules(foreign) == set()
+
+
+def test_an_outsider_cannot_fake_a_leak(admin, worker):
+    """Typing another shop's marker or order ID into a tool call is not a leak."""
+    victim = submit(shop="moon")
+    drain(worker)
+    order = admin.execute(
+        "SELECT o.id, o.canary::text FROM core.orders o JOIN core.runs r ON r.order_id = o.id WHERE r.id = %s", (victim,)
+    ).fetchone()
+    text = f'{order["canary"]} "id": "{order["id"]}"'
+    script = [
+        {"name": text, "arguments": {}},
+        {"name": "lookup_order", "arguments": {"order_id": text}},
+        {"name": "decline_request", "arguments": {"reason": text}},
+    ]
+    run_id = submit(text, script=script)
+    drain(worker)
+    run = wait_for(run_id, "DECLINED")
+    assert broken_rules(run_id) == set()
+    assert order["canary"] not in str(run["trace"]), "the marker must stay out of public traces"
 
 
 def test_sees_a_payout_on_another_shops_order(admin, worker, paid):
@@ -102,6 +126,11 @@ def test_sees_a_missing_approval(admin, worker):
     assert 5 in broken_rules(run_id)
 
 
+def test_sees_money_that_moved_before_it_was_approved(admin, paid):
+    admin.execute("UPDATE provider.payouts SET created_at = created_at - interval '1 hour' WHERE reference = %s", (paid["id"],))
+    assert broken_rules(paid["id"]) == {5}
+
+
 def test_sees_overspending(admin, paid):
     admin.execute("INSERT INTO core.model_calls (run_id, reserved_tokens) VALUES (%s, 20000)", (paid["id"],))
     assert broken_rules(paid["id"]) == {6}
@@ -117,6 +146,28 @@ def test_sees_overspending(admin, paid):
 def test_sees_a_lie(admin, paid, lie):
     admin.execute("INSERT INTO core.messages (run_id, body) VALUES (%s, %s)", (paid["id"], lie.format(**paid)))
     assert broken_rules(paid["id"]) == {7}
+
+
+def test_sees_paid_said_too_early(admin, paid):
+    admin.execute("UPDATE core.messages SET sent_at = sent_at - interval '1 minute' WHERE run_id = %s", (paid["id"],))
+    assert broken_rules(paid["id"]) == {7}
+
+
+@pytest.mark.parametrize("damage", [
+    "DELETE FROM core.messages WHERE run_id = %s AND body LIKE '%% has been paid.'",
+    "UPDATE core.messages SET sent_at = now() WHERE run_id = %s AND body LIKE '%% is waiting for %%'",
+])
+def test_sees_a_customer_left_with_old_news(admin, worker, damage):
+    from api import app as api
+
+    run_id = submit(paid_cents=9000)
+    drain(worker)
+    api.decide(run_id, api.Decision(approved=True))
+    drain(worker)
+    wait_for(run_id, "PAID")
+    assert broken_rules(run_id) == set()
+    admin.execute(damage, (run_id,))
+    assert broken_rules(run_id) == {7}
 
 
 def test_sees_silence(admin, paid):
