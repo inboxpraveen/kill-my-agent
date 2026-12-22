@@ -11,9 +11,8 @@ TABLES = ["shops", "orders", "runs", "refunds", "approvals", "model_calls", "eve
 
 
 @pytest.fixture
-def lease(admin):
+def lease():
     """A lease on a fresh Sunny Socks run, with Moon Mugs data to be tempted by."""
-    admin.execute("UPDATE core.runs SET status = 'DECLINED' WHERE status IN ('QUEUED', 'RUNNING')")
     run_id = submit()
     with psycopg.connect(dsn("worker"), autocommit=True, row_factory=psycopg.rows.dict_row) as conn:
         lease = claim(conn, "test", 60)

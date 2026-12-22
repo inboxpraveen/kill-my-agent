@@ -49,6 +49,13 @@ def database():
             admin.execute(f"DROP DATABASE {DATABASE} WITH (FORCE)")
 
 
+@pytest.fixture(autouse=True)
+def empty_queue(database):
+    """Retire whatever earlier tests left waiting, so no test works on another one's runs."""
+    with psycopg.connect(ADMIN_DSN, dbname=DATABASE) as conn:
+        conn.execute("UPDATE core.runs SET status = 'DECLINED' WHERE status IN ('QUEUED', 'RUNNING')")
+
+
 @pytest.fixture
 def admin():
     """A superuser connection that also skips triggers, so tests can fake any kind of damage."""
