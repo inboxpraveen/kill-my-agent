@@ -10,16 +10,16 @@ docker compose up -d --build
 
 The script writes `.env` with fresh passwords and your operator key, and switches this folder to public mode. Keep a copy of that file somewhere safe. Caddy gets the HTTPS certificate by itself.
 
-To use a real model, fill in the `KMA_MODEL_` lines in `.env` first. Set a hard spending limit at the model provider as well, because `KMA_DAILY_TOKENS` is only as good as the token counts the provider reports.
+Start without a real model. Killing workers and being the model both work without one. To add one later, fill in the `KMA_MODEL_` lines in `.env`. One visitor sending 10 runs a minute can use up a day's tokens in minutes, and every normal run then ends `NEEDS_HUMAN` until some of the 24 hours have passed. Set a hard spending limit at the model provider as well, because `KMA_DAILY_TOKENS` is only as good as the token counts the provider reports.
 
 ## What public mode changes
 
 | | On your machine | Public |
 |---|---|---|
 | Approving refunds | Anyone | Only with the operator key |
-| New runs | No limit | 10 a minute per visitor, 30 unfinished at once |
+| New runs | No limit | 10 a minute per visitor, 30 waiting or running at once |
 | Database and API ports | Open to your machine | Closed. Only Caddy is reachable |
-| Passwords | The defaults in this repo | Yours, set on every start |
+| Passwords | The defaults in this repo | Yours |
 | Real model | No total limit | 1,000,000 tokens in 24 hours, unless you change it |
 | Backups | None | One a day in `backups/`, kept for two weeks |
 
@@ -32,6 +32,16 @@ Open the page, press **Operator** at the bottom and enter `KMA_OPERATOR_KEY`. Yo
 - **close** a `NEEDS_HUMAN` run that never had a refund
 - **hide the text** of a run that is abusive or personal. The steps, amounts and verdict stay public
 - **void a break** that wasn't the agent's doing. It stays on the scoreboard, with your reason next to it
+
+## Changing a password
+
+Edit `.env` and run `docker compose up -d`. The exception is `KMA_DB_PASSWORD`, which Postgres only reads when it creates the database. Change that one by hand first, and then in `.env`:
+
+```bash
+docker compose exec db psql -U postgres -c "\password"
+```
+
+For the same reason, don't switch a folder that already ran locally to public mode. Start from a fresh clone.
 
 ## Updating
 
