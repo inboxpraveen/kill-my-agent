@@ -82,14 +82,14 @@ def running_supervisor(**env: str):
 
 
 @contextmanager
-def running_provider(**env: str):
-    with background("tests.serve_provider", **env) as process:
+def serving(app: str, **env: str):
+    with background("tests.serve", app, **env) as process:
         yield f"http://127.0.0.1:{int(process.stdout.readline())}"
 
 
 @pytest.fixture(scope="session")
 def provider(database):
-    with running_provider() as url:
+    with serving("provider.app") as url:
         os.environ["KMA_PROVIDER_URL"] = url
         yield url
 
@@ -119,7 +119,8 @@ def wait_for(run_id: str, *statuses: str, kills: int = 0, seconds: float = 30) -
             return run
         time.sleep(0.1)
     claims = [claim["worker"] for claim in of(run, "claimed")]
-    raise AssertionError(f"{run_id} is stuck at {run['status']}, claimed by {claims}")
+    ending = [(step["source"], step["kind"], step["payload"]) for step in run["trace"][-6:]]
+    raise AssertionError(f"{run_id} is stuck at {run['status']}, claimed by {claims}, ending {ending}")
 
 
 def of(run: dict, kind: str) -> list[dict]:

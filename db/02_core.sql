@@ -126,7 +126,7 @@ LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = '' AS $$
 $$;
 
 -- Take the next run that is waiting, or whose worker has gone quiet.
--- Refunds go first because they are on the clock. With p_refunds_only, nothing else is taken.
+-- Refunds go first, by deadline. With p_refunds_only, nothing else is taken.
 CREATE FUNCTION core.claim_run(p_owner text, p_seconds float8, p_refunds_only boolean)
 RETURNS TABLE (run_id text, epoch int, attempt int, exhausted boolean)
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = '' AS $$
@@ -135,7 +135,7 @@ LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = '' AS $$
     LEFT JOIN core.refunds f ON f.run_id = r.id
     WHERE (r.status = 'QUEUED' OR (r.status = 'RUNNING' AND r.lease_expires_at < clock_timestamp()))
       AND (f.run_id IS NOT NULL OR NOT p_refunds_only)
-    ORDER BY f.run_id IS NULL, r.created_at
+    ORDER BY f.approved_at + r.time_limit NULLS LAST, r.created_at
     LIMIT 1
     FOR UPDATE OF r SKIP LOCKED
   )

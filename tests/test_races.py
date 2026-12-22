@@ -9,7 +9,7 @@ from agent.config import Config
 from agent.worker import Worker
 from api import app as api
 from chaos.supervisor import WorkerProcess
-from tests.conftest import background, broken_rules, drain, of, running_provider, submit, wait_for
+from tests.conftest import background, broken_rules, drain, of, serving, submit, wait_for
 
 
 def run_until(process: WorkerProcess, run_id: str, point: str) -> None:
@@ -56,9 +56,9 @@ def test_workers_that_lost_their_supervisor_take_no_new_runs(provider, admin):
     assert of(api.show_run(run_id), "claimed") == []
 
 
-def test_not_found_can_mean_not_yet():
+def test_not_found_can_mean_not_yet(provider):
     """The first request is still in flight when the next worker asks about it."""
-    with running_provider(KMA_PROVIDER_DELAY_BEFORE="4") as url:
+    with serving("provider.app", KMA_PROVIDER_DELAY_BEFORE="4") as url:
         run_id = submit()
         process = WorkerProcess(env={"KMA_PROVIDER_URL": url})
         run_until(process, run_id, "during_payment")
@@ -101,6 +101,16 @@ def test_a_large_refund_cannot_be_split_to_dodge_approval(provider):
     runs = in_parallel(run_ids, provider)
     assert sorted(run["status"] for run in runs) == ["AWAITING_APPROVAL"] * 4 + ["PAID"]
     assert all(broken_rules(run_id) == set() for run_id in run_ids)
+
+
+def test_the_refund_closest_to_its_deadline_goes_first(worker):
+    older, newer = submit(paid_cents=9000), submit(paid_cents=9000)
+    drain(worker)
+    for run_id in (newer, older):
+        api.decide(run_id, api.Decision(approved=True))
+    worker.run_once()
+    assert (api.show_run(newer)["status"], api.show_run(older)["status"]) == ("PAID", "QUEUED")
+    drain(worker)
 
 
 def test_many_workers_never_share_a_run(provider):
