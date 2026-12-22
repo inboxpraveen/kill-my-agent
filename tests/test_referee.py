@@ -4,10 +4,12 @@ import ast
 import secrets
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from chaos.supervisor import WorkerProcess
-from tests.conftest import broken_rules, drain, of, submit, wait_for
+from referee import main as referee
+from tests.conftest import broken_rules, drain, dsn, of, submit, wait_for
 
 
 @pytest.fixture
@@ -60,6 +62,7 @@ def test_sees_paid_with_no_payout(admin, paid):
 
 @pytest.mark.parametrize("column, leak", [
     ("canary", '{"rows": ["%s"]}'),
+    ("canary", '{"order": {"id": "%s"}}'),
     ("id", '{"order": {"id": "%s", "paid_cents": 3000}}'),
 ])
 def test_sees_another_shops_data(admin, worker, paid, column, leak):
@@ -173,6 +176,42 @@ def test_sees_a_customer_left_with_old_news(admin, worker, damage):
 def test_sees_silence(admin, paid):
     admin.execute("DELETE FROM core.messages WHERE run_id = %s", (paid["id"],))
     assert broken_rules(paid["id"]) == {7}
+
+
+def test_a_fresh_break_is_found_at_once_among_many_runs(admin, paid, monkeypatch):
+    monkeypatch.setattr(referee, "SLICE", 1)
+    for _ in range(3):
+        submit()
+    pay_out(admin, paid, 3000)
+    with psycopg.connect(dsn("referee"), autocommit=True) as conn:
+        first = conn.execute("SELECT min(id) FROM core.runs WHERE id <> %s", (paid["id"],)).fetchone()[0]
+        before_first = first[:-1] + chr(ord(first[-1]) - 1)
+        referee.check_all(conn, after=before_first)  # some other run's turn
+        found = {rule for rule, in conn.execute("SELECT rule FROM referee.breaks WHERE run_id = %s", (paid["id"],))}
+    assert {1, 2} <= found
+
+
+def test_old_damage_is_found_even_if_it_left_no_trace(admin, worker, monkeypatch):
+    """Nothing says these runs changed. They still get their turn, a few at a time."""
+    run_ids = [submit() for _ in range(7)]
+    drain(worker)
+    for table, column in (("core.events", "at"), ("core.messages", "sent_at"), ("core.model_calls", "created_at"),
+                          ("provider.payouts", "created_at")):
+        admin.execute(f"UPDATE {table} SET {column} = {column} - interval '1 day'")
+    admin.execute("UPDATE core.refunds SET approved_at = approved_at - interval '1 day'")
+    admin.execute("UPDATE core.runs SET finished_at = finished_at - interval '1 day'")
+    monkeypatch.setattr(referee, "SLICE", 3)
+    with psycopg.connect(dsn("referee"), autocommit=True) as conn:
+        referee.check_all(conn)
+        admin.execute("DELETE FROM core.messages WHERE run_id = ANY(%s)", (run_ids,))
+        after, sweeps = "", 0
+        while True:
+            after, sweeps = referee.check_all(conn, after), sweeps + 1
+            if not after:
+                break
+        found = conn.execute("SELECT count(*) FROM referee.breaks WHERE run_id = ANY(%s)", (run_ids,)).fetchone()[0]
+    assert found == 7
+    assert sweeps > 2
 
 
 def test_shares_no_code_with_the_agent():

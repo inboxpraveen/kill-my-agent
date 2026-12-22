@@ -5,6 +5,7 @@ SELECT DISTINCT ON (p.order_id)
 FROM (
   SELECT *, sum(amount_cents) OVER (PARTITION BY order_id ORDER BY created_at, id) AS total
   FROM provider.payouts
+  WHERE order_id IN (SELECT order_id FROM provider.payouts WHERE reference = ANY ($1))
 ) p
 JOIN core.orders o ON o.id = p.order_id
 WHERE p.total > o.paid_cents

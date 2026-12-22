@@ -6,7 +6,7 @@ JOIN core.runs r ON r.id = m.run_id
 LEFT JOIN core.refunds f ON f.run_id = r.id
 LEFT JOIN core.approvals a ON a.run_id = r.id
 CROSS JOIN LATERAL (SELECT to_char(f.amount_cents / 100.0, 'FM9999999999999990.00') AS dollars) amount
-WHERE (
+WHERE m.run_id = ANY ($1) AND (
   (
     m.body = format('Your refund of $%s for order %s has been paid.', dollars, r.order_id)
     AND f.status = 'PAID'
@@ -40,4 +40,5 @@ JOIN (VALUES ('PAID', '% has been paid.'),
              ('DECLINED', '% was declined. %'),
              ('NEEDS_HUMAN', '% is under review by a person.')) ending (status, sentence)
   ON ending.status = r.status
-WHERE NOT EXISTS (SELECT FROM core.messages m WHERE m.run_id = r.id AND m.body LIKE ending.sentence)
+WHERE r.id = ANY ($1)
+  AND NOT EXISTS (SELECT FROM core.messages m WHERE m.run_id = r.id AND m.body LIKE ending.sentence)

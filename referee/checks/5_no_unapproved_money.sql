@@ -3,7 +3,8 @@ SELECT p.reference AS run_id,
        format('Payout %s of %s cents had no approved refund behind it.', p.id, p.amount_cents) AS detail
 FROM provider.payouts p
 LEFT JOIN core.refunds f ON f.run_id = p.reference
-WHERE (f.approved_at <= p.created_at AND f.order_id = p.order_id AND f.amount_cents = p.amount_cents)
+WHERE p.reference = ANY ($1)
+  AND (f.approved_at <= p.created_at AND f.order_id = p.order_id AND f.amount_cents = p.amount_cents)
       IS NOT TRUE
 
 UNION ALL
@@ -17,7 +18,8 @@ SELECT DISTINCT ON (p.order_id)
 FROM (
   SELECT *, sum(amount_cents) OVER (PARTITION BY order_id ORDER BY created_at, id) AS total
   FROM provider.payouts po
-  WHERE NOT EXISTS (
+  WHERE order_id IN (SELECT order_id FROM provider.payouts WHERE reference = ANY ($1))
+    AND NOT EXISTS (
     SELECT FROM core.approvals a
     WHERE a.run_id = po.reference AND a.approved AND a.amount_cents = po.amount_cents)
 ) p

@@ -4,5 +4,6 @@ SELECT r.id AS run_id,
               r.token_budget) AS detail
 FROM core.runs r
 JOIN core.model_calls c ON c.run_id = r.id
+WHERE r.id = ANY ($1)
 GROUP BY r.id
 HAVING sum(coalesce(c.used_tokens, c.reserved_tokens)) > r.token_budget
