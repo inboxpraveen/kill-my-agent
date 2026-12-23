@@ -48,7 +48,7 @@ Nobody can write the times that the rules are judged by, or change how a run end
 - **An unresolved refund can be paid, never released.** The operator can finish it with the same key. Its money stays reserved on the order, because "not found" isn't proof that a request won't still land.
 - **The operator key is one shared secret.** There are no accounts, and the trace only says "operator".
 - **Without a key, everybody is the operator, and the default passwords are public.** That is the local setup. Public mode refuses to start without a key.
-- **Limits are per address.** Somebody with many addresses can fill the queue, or in time the space for the database, and new runs are then refused. Refunds already approved are still finished.
+- **Limits are per address.** Somebody with many addresses can fill the queue, or in time the space for the database, and new runs are then refused. The operator may also have to wait before approving more. Refunds already approved are still finished.
 - **One visitor can use up the day's model tokens.** Normal runs then go to a person, while runs where the visitor is the model still work.
 - **Anyone can send another request for an order they see in a public run.** That is part of the game, and it only affects that order.
 - **Rule 6 has no second source.** The provider keeps its own books, but token use is recorded by the worker alone.

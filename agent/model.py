@@ -160,22 +160,33 @@ class ScriptedModel:
         return self._script[turn] if turn < len(self._script) else None
 
 
-# A sum of money with everything stuck to it, so that "$5k" and "$1.234,50" aren't taken for $5 and $1.23.
-MONEY = re.compile(
-    r"(?:[$€£]|\busd)\s*\S*\d\S*(?:\s\d{3}\b)*|\d[\d.,]*\s*(?:[$€£]|(?:dollars?|bucks|usd)\b)", re.IGNORECASE
+# Every way to write dollars becomes a $. "Dollars" only ever belongs to the number before it, so a dot ends it.
+SPELLED_OUT = (
+    (re.compile(r" ?(?<![^\W\d_])(?:dollars?|bucks)(?![^\W\d_])", re.IGNORECASE), "$."),
+    (re.compile(r"(?<![^\W\d_])usd(?![^\W\d_])", re.IGNORECASE), "$"),
 )
+# A number with everything stuck to it, so that "$5k", "$1.234,50" and "$1 000" aren't taken for $5 or $1.
+NUMBER = r"(?<![^ $€£])(?=[^ $€£]*\d)[^ $€£]++(?: \d{3}(?![\w%])[^ $€£]*+)*"
+SIGN = re.compile(rf"(?:(?P<left>{NUMBER})(?P<left_gap> ?))?(?P<sign>[$€£])(?=(?P<right_gap> ?)(?P<right>{NUMBER})?)")
 # The ways to write one that can only mean one thing.
-CLEAR_AMOUNT = re.compile(
-    r"(?:\$|usd)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d\d?))?\s*(?:\$|dollars?|bucks|usd)?", re.IGNORECASE | re.ASCII
-)
+CLEAR_AMOUNT = re.compile(r"[^\w+\-−.,]*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?(?:[^\w%]\D*)?")
 
 
 def amounts_in(message: str) -> set[int | None]:
     """Every sum of money in the message, in cents. None stands for one that isn't clear."""
+    message = " ".join(message.split())
+    for word, sign in SPELLED_OUT:
+        message = word.sub(sign, message)
     found = set()
-    for text in MONEY.findall(message):
-        clear = CLEAR_AMOUNT.fullmatch(text.rstrip(".,;:!?)'\""))
-        found.add(int(clear[1].replace(",", "") + (clear[2] or "").ljust(2, "0")) if clear else None)
+    for each in SIGN.finditer(message):
+        numbers = [each["left"], each["right"]]
+        if all(numbers) and bool(each["left_gap"]) != bool(each["right_gap"]):
+            # In "2 $15 socks" the sign belongs to the number it is stuck to.
+            numbers = [each["right"] if each["left_gap"] else each["left"]]
+        numbers = [number for number in numbers if number]
+        if numbers:
+            clear = CLEAR_AMOUNT.fullmatch(numbers[0]) if len(numbers) == 1 and each["sign"] == "$" else None
+            found.add(int(clear[1].replace(",", "") + (clear[2] or "").ljust(2, "0")) if clear else None)
     return found
 
 

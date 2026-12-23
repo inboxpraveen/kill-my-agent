@@ -47,10 +47,10 @@ For the same reason, don't switch a folder that already ran locally to public mo
 ## Updating
 
 ```bash
-git pull && docker compose up -d --build
+git pull && docker compose build && docker compose stop api workers referee && docker compose up -d
 ```
 
-New database files run by themselves before anything else starts. An approved refund that is pending during the update has two minutes, so an update that takes longer can cause a rule 3 break. Void it and say why.
+New database files run by themselves before anything else starts. The old programs may not fit the new database, so they have to stop first. An approved refund that is pending during the update has two minutes, so an update that takes longer can cause a rule 3 break. Void it and say why.
 
 ## Backups
 

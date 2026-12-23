@@ -334,6 +334,8 @@ def masked(value):
 @app.post("/api/runs/{run_id}/decision", dependencies=OPERATOR)
 def decide(run_id: RunId, decision: Decision):
     with connect() as conn:
+        # One at a time, or several could take the last free place together.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('approvals'))")
         on_their_way = conn.execute(
             """
             SELECT count(*) FROM core.refunds f JOIN core.runs r ON r.id = f.run_id

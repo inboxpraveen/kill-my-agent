@@ -2,6 +2,12 @@
 -- They still count towards the budget of their run, but not towards the daily cap on the real model.
 ALTER TABLE core.model_calls ADD COLUMN free boolean NOT NULL DEFAULT false;
 
+-- The arguments of a scripted call are now kept as text. This is for the runs that are still waiting.
+UPDATE core.runs SET script = (
+  SELECT jsonb_agg(jsonb_set(call, '{arguments}', to_jsonb((call -> 'arguments')::text)) ORDER BY turn)
+  FROM jsonb_array_elements(script) WITH ORDINALITY calls (call, turn)
+) WHERE status IN ('QUEUED', 'RUNNING') AND script <> '[]';
+
 CREATE OR REPLACE FUNCTION core.tokens_today() RETURNS bigint
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = '' AS $$
   SELECT pg_advisory_xact_lock(hashtext('core.tokens_today'));
