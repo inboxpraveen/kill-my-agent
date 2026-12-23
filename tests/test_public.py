@@ -1,19 +1,24 @@
 """The settings that make the arena safe to put on the internet."""
 
+import json
 import os
+import secrets
 import subprocess
 import sys
 from dataclasses import replace
 
 import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 from agent.config import Config
+from agent.model import ScriptedModel
 from agent.worker import Worker
 from api import app as api
 from api import visitors
 from api.visitors import RateLimit, address
 from db.migrate import FILES, migrate, set_password
+from referee.main import check_all
 from tests.conftest import ADMIN_DSN, drain, dsn, serving, submit
 from tests.test_api import send
 from tests.test_bad_neighbours import completion, fake_server
@@ -140,6 +145,66 @@ def test_a_database_from_v0_1_is_upgraded_in_place():
                 assert migrate(conn) == [path.name for path in FILES[5:]]
                 assert migrate(conn) == []
                 assert conn.execute("SELECT count(*) FROM core.orders").fetchone()[0] == 1
+        finally:
+            server.execute(f"DROP DATABASE {name} WITH (FORCE)")
+
+
+def test_an_upgrade_keeps_waiting_scripts_and_voids_working():
+    name = f"kma_upgrade_runs_{os.getpid()}"
+    old = [path for path in FILES if path.name < "10"]
+    call = {"name": "decline_request", "arguments": {"reason": "no", "n": [1, None]}}
+    long = secrets.token_hex(4000)
+    with psycopg.connect(ADMIN_DSN, autocommit=True) as server:
+        server.execute(f"CREATE DATABASE {name}")
+        try:
+            with psycopg.connect(ADMIN_DSN, dbname=name, autocommit=True) as conn:
+                for path in old:
+                    conn.execute(path.read_text(encoding="utf-8"))
+                conn.execute("CREATE TABLE public.migrations (file text PRIMARY KEY, at timestamptz DEFAULT now())")
+                conn.cursor().executemany(
+                    "INSERT INTO public.migrations (file) VALUES (%s)", [(path.name,) for path in old]
+                )
+                conn.execute("INSERT INTO core.orders (id, shop_id, item, paid_cents) VALUES ('O', 'sunny', 'x', 9000)")
+                for run_id, script in (("waiting", [call, call]), ("empty", []), ("model", None), ("late", None)):
+                    ledger_script = Jsonb(script) if script is not None else None
+                    conn.execute(
+                        "INSERT INTO core.runs (id, shop_id, order_id, message, script) VALUES (%s, 'sunny', 'O', 'x', %s)",
+                        (run_id, ledger_script),
+                    )
+                conn.execute("SET session_replication_role = replica")
+                conn.execute(
+                    """
+                    INSERT INTO core.refunds (run_id, shop_id, order_id, amount_cents, idempotency_key, status,
+                                              provider_ref, approved_at)
+                    VALUES ('late', 'sunny', 'O', 100, 'refund:late', 'PAID', 'po_1', now() - interval '1 hour')
+                    """
+                )
+                conn.execute("UPDATE core.runs SET status = 'PAID', finished_at = now() WHERE id = 'late'")
+                conn.execute("RESET session_replication_role")
+                conn.execute(
+                    """
+                    INSERT INTO referee.breaks (rule, run_id, detail) VALUES
+                      (3, 'late', 'Approved, but still QUEUED after the 00:02:00 limit.'), (7, 'model', %s)
+                    """,
+                    (long,),
+                )
+                conn.execute("INSERT INTO referee.voids (rule, run_id, reason) VALUES (3, 'late', 'The server was off')")
+
+                migrate(conn)
+                scripts = dict(conn.execute("SELECT id, script FROM core.runs").fetchall())
+                assert [json.loads(each["arguments"]) for each in scripts["waiting"]] == [call["arguments"]] * 2
+                assert ScriptedModel(scripts["waiting"]).reply([]).message["tool_calls"]
+                assert scripts["empty"] == [] and scripts["model"] is None
+                with psycopg.connect(dsn("referee"), dbname=name, autocommit=True) as referee:
+                    check_all(referee)
+                breaks = conn.execute(
+                    """
+                    SELECT detail, reason FROM referee.breaks LEFT JOIN referee.voids USING (rule, run_id, detail)
+                    WHERE rule = 3 AND detail LIKE 'Approved%'
+                    """
+                ).fetchall()
+                assert breaks == [("Approved, but not finished within 00:02:00.", "The server was off")]
+                assert conn.execute("SELECT detail FROM referee.breaks WHERE run_id = 'model'").fetchall()[0][0] == long[:300]
         finally:
             server.execute(f"DROP DATABASE {name} WITH (FORCE)")
 

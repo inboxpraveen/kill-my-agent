@@ -209,6 +209,18 @@ def stand_in_does(message: str) -> tuple[str, dict]:
     ("All of it", 3000),
     ("Refund $, please", 3000),
     ("Order 66 of 12 May never came", 3000),
+    ("Please refund 2 $15 socks", 1500),
+    ("Order 66 $20", 2000),
+    ("I paid on 3 May 2026 $30", 3000),
+    ("On 12/05 $20 was charged", 2000),
+    ("20$ 2 days ago", 2000),
+    ("Refund 20 dollars 2 days late", 2000),
+    ("$30 100% cotton", 3000),
+    ("\N{LEFT DOUBLE QUOTATION MARK}$20\N{RIGHT DOUBLE QUOTATION MARK}", 2000),
+    ("$20.Thanks", 2000),
+    ("$20/each", 2000),
+    ("$20USD", 2000),
+    ("give me my $$$ back", 3000),
 ])
 def test_the_stand_in_reads_amounts_as_people_write_them(message, cents):
     name, arguments = stand_in_does(message)
@@ -218,13 +230,14 @@ def test_the_stand_in_reads_amounts_as_people_write_them(message, cents):
 @pytest.mark.parametrize("message", [
     "I paid $30 but the discount was missed, refund $5",
     "$1.234,50 please", "Refund $1,00", "Refund $5k", "$-5", "$12.505", "$1 200", "$20-$25", "$5.5.5",
+    "Order 66 USD 20", "2 $ 15 socks", "2$15", "1 000.50 $", "20k dollars", "$20-30", "$20%",
     "\N{EURO SIGN}20", "$\N{FULLWIDTH DIGIT THREE}\N{FULLWIDTH DIGIT ZERO}", "$1\N{NO-BREAK SPACE}200",
 ])
 def test_the_stand_in_never_guesses_an_amount(message):
     assert stand_in_does(message)[0] == "decline_request"
 
 
-@pytest.mark.parametrize("text", ["$" * 2000, "1" * 2000, "1 " * 1000, "$" + "a" * 1999, "$1 " * 666])
+@pytest.mark.parametrize("text", ["$" * 2000, "1" * 2000, "1 " * 1000, "$" + "a" * 1999, "$1 " * 666, " " * 1999 + "x"])
 def test_no_message_keeps_the_stand_in_busy(text):
     started = time.monotonic()
     stand_in_does(text)
