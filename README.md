@@ -6,9 +6,9 @@ Most "break the AI" games ask you to trick a prompt. This one lets you pull the 
 
 The agent works for two fake shops and moves fake money. Everything else is real: real processes, real crashes, a real Postgres database, and a public record of every attack.
 
-![The worker is killed twice right after paying. Another one takes over each time, and the customer is paid once.](docs/kill.gif)
+![An agent writes down that it is about to pay, sends the customer $30 and crashes. A new agent reads the note, asks the bank, hears "already paid" and sends nothing.](docs/kill.webp)
 
-*Killed twice, right after the money moved. Paid once. Shown at four times the real speed.*
+*One run as an animation: killed right after the money moved, paid once. To kill the real one, see [Try it](#try-it).*
 
 > **Status: ready to run on your machine, not online yet.** Everything the public arena needs is built, but it isn't live. Watch the repo to know when it is.
 >
