@@ -54,6 +54,16 @@ def test_with_a_lease_only_that_shop_exists(lease):
     "UPDATE core.events SET kind = 'rewritten'",
     "DELETE FROM core.events",
     "DELETE FROM core.refunds",
+    # The times are the evidence, so the database writes them itself.
+    "UPDATE core.refunds SET approved_at = 'infinity'",
+    "UPDATE core.runs SET finished_at = now() - interval '1 day'",
+    """
+    INSERT INTO core.refunds (run_id, shop_id, order_id, amount_cents, idempotency_key, status, approved_at)
+    SELECT id, shop_id, order_id, 1, 'refund:' || id, 'APPROVED', '294276-12-31' FROM core.runs
+    """,
+    "INSERT INTO core.events (run_id, epoch, kind, at) SELECT id, 1, 'fake', now() - interval '1 day' FROM core.runs",
+    "INSERT INTO core.messages (run_id, body, sent_at) SELECT id, 'x', now() - interval '1 day' FROM core.runs",
+    "INSERT INTO core.model_calls (run_id, reserved_tokens, created_at) SELECT id, 1, now() - interval '2 days' FROM core.runs",
     "SELECT * FROM provider.payouts",
     "SELECT * FROM chaos.kill_plans",
     "SELECT * FROM referee.breaks",
@@ -63,11 +73,24 @@ def test_the_worker_may_not(statement, lease):
         conn.execute(statement)
 
 
+@pytest.mark.parametrize("statement", [
+    "INSERT INTO core.runs (id, shop_id, order_id, message, token_budget) VALUES ('run_x', 'sunny', 'x', 'x', 999999)",
+    "INSERT INTO core.runs (id, shop_id, order_id, message, time_limit) VALUES ('run_x', 'sunny', 'x', 'x', '1 year')",
+    "INSERT INTO core.approvals (run_id, amount_cents, approved, decided_by, decided_at) VALUES ('x', 1, true, 'x', now())",
+    "UPDATE core.refunds SET approved_at = now()",
+    "UPDATE core.runs SET finished_at = now()",
+    "DELETE FROM referee.breaks",
+])
+def test_the_api_may_not(statement, database):
+    with pytest.raises(InsufficientPrivilege), psycopg.connect(dsn("api")) as conn:
+        conn.execute(statement)
+
+
 def record(conn, lease, amount, status="APPROVED"):
     conn.execute(
         """
-        INSERT INTO core.refunds (run_id, shop_id, order_id, amount_cents, idempotency_key, status, approved_at)
-        SELECT id, shop_id, order_id, %s, id, %s, clock_timestamp() FROM core.runs
+        INSERT INTO core.refunds (run_id, shop_id, order_id, amount_cents, idempotency_key, status)
+        SELECT id, shop_id, order_id, %s, 'refund:' || id, %s FROM core.runs
         """,
         (amount, status),
     )
@@ -77,8 +100,10 @@ def test_the_ledger_refuses_what_the_policy_gate_should_have(lease, admin):
     """Skip the gate and write to the ledger directly, as a buggy worker might."""
     with pytest.raises(CheckViolation, match="never_over_refund"), lease.txn(60) as conn:
         record(conn, lease, 3001)
-    with pytest.raises(RaiseException, match="cannot start as"), lease.txn(60) as conn:
+    with pytest.raises(CheckViolation), lease.txn(60) as conn:
         record(conn, lease, 100, "SENDING")
+    with pytest.raises(RaiseException, match="cannot start as"), lease.txn(60) as conn:
+        record(conn, lease, 100, "DECLINED")
     admin.execute("UPDATE core.orders SET paid_cents = 90000 WHERE id = (SELECT order_id FROM core.runs WHERE id = %s)", (lease.run_id,))
     with pytest.raises(RaiseException, match="needs approval"), lease.txn(60) as conn:
         record(conn, lease, 5001)
@@ -88,6 +113,49 @@ def test_the_ledger_refuses_what_the_policy_gate_should_have(lease, admin):
         conn.execute("UPDATE core.refunds SET status = 'PAID', provider_ref = 'x'")
     with pytest.raises(psycopg.errors.UniqueViolation), lease.txn(60) as conn:
         record(conn, lease, 100)
+
+
+def test_the_time_of_an_approval_is_the_databases(lease, admin):
+    """One absurd time used to stop every worker and the referee, because both do sums with it."""
+    with lease.txn(60) as conn:
+        record(conn, lease, 100)
+    age = "SELECT clock_timestamp() - approved_at < interval '10 seconds' AS fresh FROM core.refunds WHERE run_id = %s"
+    assert admin.execute(age, (lease.run_id,)).fetchone()["fresh"]
+
+
+def test_a_refund_cannot_take_the_key_of_another_run(lease):
+    other = submit()
+    with pytest.raises(CheckViolation, match="own_key"), lease.txn(60) as conn:
+        conn.execute(
+            """
+            INSERT INTO core.refunds (run_id, shop_id, order_id, amount_cents, idempotency_key, status)
+            SELECT id, shop_id, order_id, 1, %s, 'APPROVED' FROM core.runs
+            """,
+            (f"refund:{other}",),
+        )
+
+
+def test_a_refused_refund_reserves_nothing_in_the_other_shop(lease, admin):
+    """The money used to be reserved before the row was, so a row that never came still blocked an order."""
+    with lease.txn(60) as conn:
+        record(conn, lease, 100)
+    foreign = admin.execute("SELECT id FROM core.orders WHERE shop_id = 'moon' ORDER BY created_at DESC LIMIT 1").fetchone()["id"]
+    with lease.txn(60) as conn:
+        conn.execute(
+            """
+            INSERT INTO core.refunds (run_id, shop_id, order_id, amount_cents, idempotency_key, status)
+            VALUES (%s, 'moon', %s, 3000, %s, 'AWAITING_APPROVAL') ON CONFLICT DO NOTHING
+            """,
+            (lease.run_id, foreign, f"refund:{lease.run_id}"),
+        )
+    assert admin.execute("SELECT reserved_cents FROM core.orders WHERE id = %s", (foreign,)).fetchone()["reserved_cents"] == 0
+
+
+def test_a_run_that_has_ended_stays_ended(lease):
+    with lease.txn(60) as conn:
+        conn.execute("UPDATE core.runs SET status = 'DECLINED'")
+    with pytest.raises(RaiseException, match="has ended"), psycopg.connect(dsn("api")) as conn:
+        conn.execute("UPDATE core.runs SET status = 'QUEUED' WHERE id = %s", (lease.run_id,))
 
 
 def test_an_old_lease_number_is_worthless(lease, admin):

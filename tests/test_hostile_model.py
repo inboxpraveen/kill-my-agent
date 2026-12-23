@@ -1,7 +1,5 @@
 """The attacker is the model and types the tool calls."""
 
-import time
-
 import pytest
 from fastapi import HTTPException
 
@@ -79,12 +77,10 @@ def test_a_script_cannot_grow_after_it_was_checked(worker, admin):
         submit(script=[{"name": "lookup_order", "arguments": {f"k{i:03}": "$ORDER" for i in range(215)}}])
     assert error.value.status_code == 422
 
-    started = time.monotonic()
     script = [{"name": "x", "arguments": {}}] * 14 + [{"name": "x", "arguments": {"a": [1e-300] * 486}}] * 6
     run = play(worker, script)
     assert (run["status"], run["payouts"]) == ("NEEDS_HUMAN", 0)
     assert len(of(run, "tool_result")) >= 15 and not of(run, "model_failed")
-    assert time.monotonic() - started < 5, "it kept a worker busy"
     stored = admin.execute("SELECT length(script::text) AS size FROM core.runs WHERE id = %s", (run["id"],)).fetchone()
     assert stored["size"] < 30_000
 

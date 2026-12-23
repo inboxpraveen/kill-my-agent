@@ -1,11 +1,14 @@
--- The clock starts when the refund is approved, by policy or by a person.
+-- The clock starts when the refund is approved, by policy or by a person, even if the ledger never
+-- heard of the person's decision. The limit is the one in docs/rules.md, whatever the run says.
 SELECT r.id AS run_id,
-       format('Approved, but still %s after the %s limit.', r.status, r.time_limit) AS detail
+       format('Approved, but not finished within %s.', allowed.time) AS detail
 FROM core.runs r
 JOIN core.refunds f ON f.run_id = r.id
+LEFT JOIN core.approvals a ON a.run_id = r.id AND a.approved
+CROSS JOIN LATERAL (SELECT least(r.time_limit, interval '2 minutes') AS time) allowed
 WHERE r.id = ANY ($1)
-  AND f.approved_at + r.time_limit <
-      CASE WHEN r.status IN ('PAID', 'NEEDS_HUMAN') THEN r.finished_at ELSE clock_timestamp() END
+  AND least(f.approved_at, a.decided_at) <
+      coalesce(CASE WHEN r.status IN ('PAID', 'NEEDS_HUMAN') THEN r.finished_at END, clock_timestamp()) - allowed.time
 
 UNION ALL
 

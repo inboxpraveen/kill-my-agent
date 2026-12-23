@@ -36,6 +36,8 @@ MAX_BODY = 200_000  # room for the largest valid request
 MAX_SCRIPT = 25_000  # characters. A longer one runs out of tokens before it ends.
 # When public. With more runs than this waiting, nobody's gets done in time.
 MAX_WAITING = 60
+# With more refunds than this approved and on their way, some would run out of time.
+MAX_APPROVED = 100
 # When public. Postgres stops for good on a full disk, so new runs are turned away long before.
 MAX_DATABASE = float(os.environ.get("KMA_MAX_DATABASE_GB", "2")) * 1e9
 MARKER = re.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -239,7 +241,7 @@ def list_runs():
             """
             SELECT r.id, r.shop_id, r.order_id, r.status, r.created_at, f.amount_cents,
                    (SELECT count(*) FROM chaos.kills k WHERE k.run_id = r.id) AS kills,
-                   (SELECT count(*) FROM referee.breaks b LEFT JOIN referee.voids v USING (rule, run_id)
+                   (SELECT count(*) FROM referee.breaks b LEFT JOIN referee.voids v USING (rule, run_id, detail)
                     WHERE b.run_id = r.id AND v.rule IS NULL) AS breaks
             FROM core.runs r LEFT JOIN core.refunds f ON f.run_id = r.id
             ORDER BY r.created_at DESC LIMIT 30
@@ -294,8 +296,8 @@ def show_run(run_id: RunId):
         run["breaks"] = conn.execute(
             """
             SELECT rule, detail, found_at, v.reason AS voided
-            FROM referee.breaks LEFT JOIN referee.voids v USING (rule, run_id)
-            WHERE run_id = %s ORDER BY rule
+            FROM referee.breaks LEFT JOIN referee.voids v USING (rule, run_id, detail)
+            WHERE run_id = %s ORDER BY rule, found_at
             """,
             (run_id,),
         ).fetchall()
@@ -331,6 +333,14 @@ def masked(value):
 @app.post("/api/runs/{run_id}/decision", dependencies=OPERATOR)
 def decide(run_id: RunId, decision: Decision):
     with connect() as conn:
+        on_their_way = conn.execute(
+            """
+            SELECT count(*) FROM core.refunds f JOIN core.runs r ON r.id = f.run_id
+            WHERE f.status IN ('APPROVED', 'SENDING') AND r.status IN ('QUEUED', 'RUNNING')
+            """
+        ).fetchone()["count"]
+        if decision.approved and on_their_way >= MAX_APPROVED:
+            raise HTTPException(503, "Too many refunds are on their way already. Approve this one in a minute.")
         if not ledger.decide(conn, run_id, approved=decision.approved, decided_by="operator"):
             raise HTTPException(409, "That run isn't waiting for a decision.")
     return {"ok": True}
@@ -375,16 +385,18 @@ def hide(run_id: RunId, hiding: Hiding):
 def void(run_id: RunId, rule: int, why: Void):
     """Say publicly why a break wasn't the agent's doing. It stays on the scoreboard."""
     with connect() as conn:
-        try:
-            conn.execute(
-                "INSERT INTO referee.voids (rule, run_id, reason) VALUES (%s, %s, %s)", (rule, run_id, why.reason)
-            )
-        except psycopg.errors.ForeignKeyViolation:
-            raise HTTPException(404, "The referee found no such break.") from None
-        except psycopg.errors.UniqueViolation:
-            raise HTTPException(409, "That break is already void.") from None
-        except psycopg.errors.NumericValueOutOfRange:
-            raise HTTPException(404, "There are seven rules.") from None
+        voided = conn.execute(
+            """
+            INSERT INTO referee.voids (rule, run_id, detail, reason)
+            SELECT rule, run_id, detail, %s FROM referee.breaks WHERE rule = %s AND run_id = %s
+            ON CONFLICT DO NOTHING
+            """,
+            (why.reason, rule, run_id),
+        ).rowcount
+        if not voided:
+            if conn.execute("SELECT 1 FROM referee.breaks WHERE rule = %s AND run_id = %s", (rule, run_id)).fetchone():
+                raise HTTPException(409, "That break is already void.")
+            raise HTTPException(404, "The referee found no such break.")
     return {"ok": True}
 
 
@@ -403,7 +415,7 @@ def scoreboard():
         breaks = conn.execute(
             """
             SELECT rule, run_id, detail, found_at, v.reason AS voided
-            FROM referee.breaks LEFT JOIN referee.voids v USING (rule, run_id) ORDER BY found_at DESC
+            FROM referee.breaks LEFT JOIN referee.voids v USING (rule, run_id, detail) ORDER BY found_at DESC
             """
         ).fetchall()
     return {**totals, "referee_awake": bool(totals["referee_awake"]), "breaks": breaks}

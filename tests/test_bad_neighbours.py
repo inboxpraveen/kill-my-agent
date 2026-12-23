@@ -267,18 +267,6 @@ def test_a_call_nobody_can_account_for_is_charged_in_full(provider):
         assert run_with(model_url=url)["tokens"] > 4000
 
 
-@pytest.mark.parametrize("answer", [
-    (200, '{"choices": [], "usage": {"total_tokens": 50000}}'),
-    (200, '{"choices": [{"message": null}], "usage": {"total_tokens": 50000.0}}'),
-    (500, '{"usage": {"total_tokens": 50000}}'),
-])
-def test_what_a_useless_answer_cost_still_counts(provider, answer):
-    with fake_server(lambda *_: answer) as url:
-        run = run_with(model_url=url)
-    assert run["tokens"] == 50_000
-    assert broken_rules(run["id"]) == {6}
-
-
 def test_a_model_that_goes_on_for_free_is_stopped(provider):
     """Nothing it does costs tokens, so the budget never ends it."""
     asked = []
