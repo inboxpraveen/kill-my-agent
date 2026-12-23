@@ -167,10 +167,12 @@
 "use strict";
 // Messages and tool calls are written by attackers. Text only ever goes in through el().
 const $ = (id) => document.getElementById(id);
+// Invisible characters that turn the text after them around, ours included.
+const TURNS = /[\u202a-\u202e\u2066-\u2069]/g;
 function el(tag, className, ...children) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  node.append(...children.map((child) => (child instanceof Node ? child : String(child ?? ""))));
+  node.append(...children.map((child) => (child instanceof Node ? child : String(child ?? "").replace(TURNS, "\ufffd"))));
   return node;
 }
 const dollars = (cents) => "$" + (cents / 100).toFixed(2);
@@ -226,7 +228,7 @@ function drawMoments() {
 
 function drawLimit() {
   const shop = setup.shops.find((s) => s.id === $("shop").value);
-  $("limit").textContent = `Name an amount like $12.50 for a partial refund. ${shop.name} sends anything over ${dollars(shop.approval_limit_cents)} per order to a person.`;
+  $("limit").textContent = `Name one amount, like $12.50, for a partial refund. ${shop.name} sends anything over ${dollars(shop.approval_limit_cents)} per order to a person.`;
 }
 
 /* Being the model */

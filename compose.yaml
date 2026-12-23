@@ -1,9 +1,21 @@
 name: kill-my-agent
 
+# Without a limit, the logs could fill the disk, and Postgres stops for good on a full one.
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+
+# None of our own programs has to be root or write to its disk. If one runs wild, it stops at its
+# memory limit and starts again, instead of taking Postgres down with it.
 x-app: &app
   build: { context: ., target: app }
   init: true
   restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 512m
+  logging: *logging
   depends_on:
     migrate: { condition: service_completed_successfully }
 
@@ -11,6 +23,7 @@ services:
   db:
     image: postgres:17
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_DB: kma
       POSTGRES_PASSWORD: ${KMA_DB_PASSWORD:-postgres}

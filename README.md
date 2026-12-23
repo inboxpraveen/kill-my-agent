@@ -12,7 +12,7 @@ The agent works for two fake shops and moves fake money. Everything else is real
 
 > **Status: ready to run on your machine, not online yet.** Everything the public arena needs is built, but it isn't live. Watch the repo to know when it is.
 >
-> Review before launch found three ways to break rule 3. All are fixed, and written up in [postmortems/](postmortems).
+> Review before launch found five ways to break rule 3, and one to break rule 6 without the referee noticing. All are fixed, and written up in [postmortems/](postmortems).
 
 ## Try it
 
