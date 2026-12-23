@@ -36,7 +36,7 @@ MAX_BODY = 200_000  # room for the largest valid request
 MAX_SCRIPT = 25_000  # characters. A longer one runs out of tokens before it ends.
 # When public. With more runs than this waiting, nobody's gets done in time.
 MAX_WAITING = 60
-# With more approved refunds than this on their way, and a kill for each, a small server runs out of time.
+# Approved refunds on their way. They all have the same two minutes, and a small server needs some room.
 MAX_APPROVED = 50
 # When public. Postgres stops for good on a full disk, so new runs are turned away long before.
 MAX_DATABASE = float(os.environ.get("KMA_MAX_DATABASE_GB", "2")) * 1e9
