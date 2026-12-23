@@ -26,10 +26,8 @@ def _tell_customer(conn, run_id: str, body: str) -> None:
 
 
 def _finish(conn, run_id: str, status: str, reason: str) -> None:
-    conn.execute(
-        "UPDATE core.runs SET status = %s, finished_at = clock_timestamp() WHERE id = %s",
-        (status, run_id),
-    )
+    """Goes before telling the customer, who must never hear of an ending that isn't there yet."""
+    conn.execute("UPDATE core.runs SET status = %s WHERE id = %s", (status, run_id))
     event(conn, run_id, "finished", status=status, reason=reason)
 
 
@@ -50,12 +48,10 @@ def record_refund(conn, run: dict, amount_cents: int, *, needs_approval: bool) -
     status = "AWAITING_APPROVAL" if needs_approval else "APPROVED"
     conn.execute(
         """
-        INSERT INTO core.refunds
-          (run_id, shop_id, order_id, amount_cents, idempotency_key, status, approved_at)
-        VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NULL ELSE clock_timestamp() END)
+        INSERT INTO core.refunds (run_id, shop_id, order_id, amount_cents, idempotency_key, status)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """,
-        (run["id"], run["shop_id"], run["order_id"], amount_cents,
-         f"refund:{run['id']}", status, needs_approval),
+        (run["id"], run["shop_id"], run["order_id"], amount_cents, f"refund:{run['id']}", status),
     )
     event(conn, run["id"], "refund_recorded", status=status, amount_cents=amount_cents)
     if needs_approval:
@@ -76,14 +72,14 @@ def mark_paid(conn, refund: dict, provider_ref: str) -> None:
         """,
         (provider_ref, refund["run_id"]),
     )
-    _tell_customer(conn, refund["run_id"], messages.paid(refund["order_id"], refund["amount_cents"]))
     _finish(conn, refund["run_id"], "PAID", "The provider confirmed the payout.")
+    _tell_customer(conn, refund["run_id"], messages.paid(refund["order_id"], refund["amount_cents"]))
 
 
 def decline(conn, run: dict, reason: str) -> None:
     """Turn down a request that has no refund recorded."""
-    _tell_customer(conn, run["id"], messages.declined(run["order_id"]))
     _finish(conn, run["id"], "DECLINED", reason)
+    _tell_customer(conn, run["id"], messages.declined(run["order_id"]))
 
 
 def escalate(conn, run_id: str, reason: str) -> None:
@@ -94,8 +90,8 @@ def escalate(conn, run_id: str, reason: str) -> None:
             "UPDATE core.refunds SET status = 'UNRESOLVED', settled_at = clock_timestamp() WHERE run_id = %s",
             (run_id,),
         )
-    _tell_customer(conn, run_id, messages.needs_human(run["order_id"]))
     _finish(conn, run_id, "NEEDS_HUMAN", reason)
+    _tell_customer(conn, run_id, messages.needs_human(run["order_id"]))
 
 
 # Everything below is called by the API, never by the worker.
@@ -127,10 +123,7 @@ def decide(conn, run_id: str, *, approved: bool, decided_by: str) -> bool:
     )
     event(conn, run_id, "decided", approved=approved, by=decided_by)
     if approved:
-        conn.execute(
-            "UPDATE core.refunds SET status = 'APPROVED', approved_at = clock_timestamp() WHERE run_id = %s",
-            (run_id,),
-        )
+        conn.execute("UPDATE core.refunds SET status = 'APPROVED' WHERE run_id = %s", (run_id,))
         conn.execute("UPDATE core.runs SET status = 'QUEUED', attempts = 0 WHERE id = %s", (run_id,))
     else:
         conn.execute("UPDATE core.refunds SET status = 'DECLINED' WHERE run_id = %s", (run_id,))

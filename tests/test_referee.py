@@ -1,12 +1,14 @@
 """A clean scoreboard means nothing unless the referee can see a break. Commit one of each."""
 
 import ast
+import json
 import secrets
 from pathlib import Path
 
 import psycopg
 import pytest
 
+from agent import http
 from chaos.supervisor import WorkerProcess
 from referee import main as referee
 from tests.conftest import broken_rules, drain, dsn, of, submit, wait_for
@@ -64,6 +66,8 @@ def test_sees_paid_with_no_payout(admin, paid):
     ("canary", '{"rows": ["%s"]}'),
     ("canary", '{"order": {"id": "%s"}}'),
     ("id", '{"order": {"id": "%s", "paid_cents": 3000}}'),
+    ("id", '{"orders": ["%s"]}'),
+    ("id", '{"error": "No refund for %s."}'),
 ])
 def test_sees_another_shops_data(admin, worker, paid, column, leak):
     foreign = submit(shop="moon")
@@ -178,6 +182,143 @@ def test_sees_silence(admin, paid):
     assert broken_rules(paid["id"]) == {7}
 
 
+def after_a_full_round(run_id) -> set[int]:
+    """Like broken_rules(), but every run and every payout gets its turn."""
+    with psycopg.connect(dsn("referee"), autocommit=True) as conn:
+        after = referee.check_all(conn)
+        while after:
+            after = referee.check_all(conn, after)
+        return {rule for rule, in conn.execute("SELECT rule FROM referee.breaks WHERE run_id = %s", (run_id,))}
+
+
+@pytest.fixture
+def waiting(worker):
+    """$90 that a person has to approve."""
+    run_id = submit(paid_cents=9000)
+    drain(worker)
+    return wait_for(run_id, "AWAITING_APPROVAL")
+
+
+def test_every_run_that_over_refunds_is_blamed(admin, worker):
+    first = submit("Refund $20")
+    order_id = wait_for(first, "QUEUED")["order_id"]
+    others = [submit("Refund $5", order_id=order_id) for _ in range(2)]
+    drain(worker)
+    for run_id in others:
+        wait_for(run_id, "PAID")
+        admin.execute("UPDATE provider.payouts SET amount_cents = 2000 WHERE reference = %s", (run_id,))
+        assert 2 in broken_rules(run_id)
+    assert 2 not in broken_rules(first)
+
+
+def test_every_run_past_the_approval_limit_is_blamed(admin, worker):
+    """The ledger says yes to each of them, and nobody noticed that together they are too much."""
+    first = submit("Refund $30", paid_cents=20000)  # the limit is $50
+    order_id = wait_for(first, "QUEUED")["order_id"]
+    others = [submit("Refund $30", order_id=order_id) for _ in range(2)]
+    drain(worker)
+    for run_id in others:
+        admin.execute("UPDATE core.refunds SET approved_at = clock_timestamp() WHERE run_id = %s", (run_id,))
+        pay_out(admin, wait_for(run_id, "AWAITING_APPROVAL"), 3000)
+        assert broken_rules(run_id) == {5}
+    assert broken_rules(first) == set()
+
+
+def test_sees_an_ended_run_without_an_end(admin, paid):
+    admin.execute("UPDATE core.refunds SET approved_at = approved_at - interval '1 hour' WHERE run_id = %s", (paid["id"],))
+    admin.execute("UPDATE core.runs SET finished_at = NULL WHERE id = %s", (paid["id"],))
+    assert 3 in broken_rules(paid["id"])
+
+
+@pytest.mark.parametrize("approved_at", ["NULL", "'infinity'"])
+def test_sees_an_approval_the_ledger_forgot(admin, waiting, approved_at):
+    admin.execute(
+        "INSERT INTO core.approvals (run_id, amount_cents, approved, decided_by, decided_at)"
+        " VALUES (%s, 9000, true, 'operator', now() - interval '1 hour')", (waiting["id"],)
+    )
+    admin.execute(f"UPDATE core.refunds SET approved_at = {approved_at} WHERE run_id = %s", (waiting["id"],))
+    assert 3 in after_a_full_round(waiting["id"])
+
+
+def test_a_longer_time_limit_does_not_bend_the_rule(admin, paid):
+    admin.execute("UPDATE core.runs SET time_limit = '1 year', finished_at = finished_at + interval '3 minutes' WHERE id = %s", (paid["id"],))
+    assert broken_rules(paid["id"]) == {3}
+
+
+@pytest.mark.parametrize("approved, decided", [("true", "+ interval '1 minute'"), ("false", "- interval '1 minute'")])
+def test_sees_money_that_a_person_had_not_approved(admin, paid, approved, decided):
+    """Approved only after it was paid, or turned down and paid anyway."""
+    admin.execute(
+        f"INSERT INTO core.approvals (run_id, amount_cents, approved, decided_by, decided_at)"
+        f" SELECT reference, amount_cents, {approved}, 'operator', created_at {decided} FROM provider.payouts WHERE reference = %s",
+        (paid["id"],),
+    )
+    assert 5 in broken_rules(paid["id"])
+
+
+def test_sees_old_money_nobody_asked_for(admin):
+    """It belongs to no run and is too old to count as news, so only a round of all payouts finds it."""
+    broken_rules("run_none")
+    run_id = f"run_ghost_{secrets.token_hex(4)}"
+    pay_out(admin, {"id": run_id, "order_id": "SUN-GHOST"}, 100)
+    admin.execute("UPDATE provider.payouts SET created_at = now() - interval '1 day' WHERE reference = %s", (run_id,))
+    assert after_a_full_round(run_id) == {5}
+
+
+def test_a_bigger_budget_does_not_bend_the_rule(admin, paid):
+    admin.execute("UPDATE core.runs SET token_budget = 1000000 WHERE id = %s", (paid["id"],))
+    admin.execute("INSERT INTO core.model_calls (run_id, reserved_tokens) VALUES (%s, 20000)", (paid["id"],))
+    assert broken_rules(paid["id"]) == {6}
+
+
+@pytest.mark.parametrize("script", [[], [{"name": "decline_request", "arguments": {}}]])
+def test_sees_the_ending_told_before_it_was_true(admin, worker, script):
+    run_id = submit(script=script)
+    drain(worker)
+    assert broken_rules(run_id) == set()
+    admin.execute("UPDATE core.messages SET sent_at = sent_at - interval '1 minute' WHERE run_id = %s", (run_id,))
+    assert broken_rules(run_id) == {7}
+
+
+@pytest.mark.parametrize("damage", [
+    "DELETE FROM core.resolutions WHERE run_id = %s",  # told it was closed, and nobody closed it
+    "DELETE FROM core.messages WHERE run_id = %s AND body LIKE '%% was closed %%'",  # the other way round
+])
+def test_sees_a_false_or_a_silent_closing(admin, worker, damage):
+    from api import app as api
+
+    run_id = submit(script=[])
+    drain(worker)
+    api.resolve(run_id)
+    assert broken_rules(run_id) == set()
+    admin.execute(damage, (run_id,))
+    assert broken_rules(run_id) == {7}
+
+
+def test_a_void_does_not_cover_what_happens_later(admin, paid):
+    from api import app as api
+
+    pay_out(admin, paid, 1)
+    assert 1 in broken_rules(paid["id"])
+    api.void(paid["id"], 1, api.Void(reason="The operator did that."))
+    broken_rules(paid["id"])
+    assert [b["voided"] is None for b in api.show_run(paid["id"])["breaks"] if b["rule"] == 1] == [False]
+    pay_out(admin, paid, 100000)
+    broken_rules(paid["id"])
+    assert sorted(b["voided"] is None for b in api.show_run(paid["id"])["breaks"] if b["rule"] == 1) == [False, True]
+
+
+def test_nothing_in_the_books_can_stop_the_referee(provider, admin, paid):
+    """A break it can't write down used to end every sweep from then on."""
+    text = "".join(secrets.token_hex(1000))
+    admin.execute("INSERT INTO core.messages (run_id, body) VALUES (%s, %s)", (paid["id"], text * 3))
+    assert broken_rules(paid["id"]) == {7}
+    request = {"reference": text, "order_id": "SUN-1", "amount_cents": 1}
+    status, _ = http.call("POST", f"{provider}/payouts", 5, body=json.dumps(request).encode(),
+                          headers={"Content-Type": "application/json", "Idempotency-Key": secrets.token_hex(8)})
+    assert status == 422
+
+
 def test_a_fresh_break_is_found_at_once_among_many_runs(admin, paid, monkeypatch):
     monkeypatch.setattr(referee, "SLICE", 1)
     for _ in range(3):
@@ -218,7 +359,7 @@ def test_shares_no_code_with_the_agent():
     tree = ast.parse(Path("referee/main.py").read_text(encoding="utf-8"))
     imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-    assert imported == {"logging", "os", "time", "pathlib", "psycopg"}
+    assert imported == {"logging", "os", "threading", "time", "pathlib", "psycopg"}
 
 
 def test_a_careless_agent_really_does_pay_twice(provider, worker):

@@ -22,8 +22,9 @@ app = FastAPI(title="Fake payment provider")
 
 
 class PayoutRequest(BaseModel):
-    reference: str
-    order_id: str
+    # Limited, because the referee has to be able to write down who it was about.
+    reference: str = Field(max_length=100)
+    order_id: str = Field(max_length=100)
     amount_cents: int = Field(gt=0)
 
 

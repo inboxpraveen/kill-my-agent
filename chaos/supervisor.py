@@ -20,6 +20,7 @@ from agent.config import Config
 log = logging.getLogger("supervisor")
 
 # A healthy worker reaches a checkpoint well within this, unless it is waiting for the model.
+# The database gets as long to answer a question.
 QUIET_SECONDS = float(os.environ.get("KMA_QUIET_SECONDS", "30"))
 MODEL_SECONDS = float(os.environ.get("KMA_MODEL_TIMEOUT", Config.model_timeout))
 
@@ -56,8 +57,24 @@ class WorkerProcess:
         self._process.wait()
 
 
+def give_up() -> None:
+    """Nothing can interrupt a query whose answer got lost. Docker starts all of this again."""
+    log.error("The database has stopped answering")
+    os._exit(1)
+
+
 def wants_kill(conn: psycopg.Connection, run_id: str, point: str, pid: int) -> bool:
     """Use up one planned kill. It commits first, or the next worker would die here too."""
+    timer = threading.Timer(QUIET_SECONDS, give_up)
+    timer.daemon = True
+    timer.start()
+    try:
+        return _use_up_kill(conn, run_id, point, pid)
+    finally:
+        timer.cancel()
+
+
+def _use_up_kill(conn: psycopg.Connection, run_id: str, point: str, pid: int) -> bool:
     with conn.transaction():
         planned = conn.execute(
             """
