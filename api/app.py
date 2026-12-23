@@ -181,7 +181,8 @@ class Shared:
 
 @app.get("/", include_in_schema=False)
 def page():
-    return FileResponse(PAGE)
+    # Without this, a browser that has been here before may go on using an old page after an update.
+    return FileResponse(PAGE, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/setup")
