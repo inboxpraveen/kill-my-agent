@@ -271,6 +271,16 @@ def test_a_bigger_budget_does_not_bend_the_rule(admin, paid):
     assert broken_rules(paid["id"]) == {6}
 
 
+@pytest.mark.parametrize("script", [None, [], [{"name": "decline_request", "arguments": {}}]])
+def test_a_customer_never_hears_of_an_ending_before_it_is_there(admin, worker, script):
+    run_id = submit(script=script)
+    drain(worker)
+    times = admin.execute(
+        "SELECT finished_at, sent_at FROM core.runs r JOIN core.messages m ON m.run_id = r.id WHERE r.id = %s", (run_id,)
+    ).fetchall()
+    assert len(times) == 1 and times[0]["finished_at"] <= times[0]["sent_at"]
+
+
 @pytest.mark.parametrize("script", [[], [{"name": "decline_request", "arguments": {}}]])
 def test_sees_the_ending_told_before_it_was_true(admin, worker, script):
     run_id = submit(script=script)

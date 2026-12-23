@@ -30,7 +30,7 @@ docker compose exec api python -m chaos.gauntlet
 
 No API key is needed, because a simple stand-in plays the model. To use a real one, copy `.env.example` to `.env`, fill it in, and run the first command again.
 
-Whoever can open the page can also approve refunds, so keep it on localhost. To put it online, with a login for the operator, follow [docs/deploy.md](docs/deploy.md).
+Whoever can open the page can also approve refunds, so it only takes requests through `localhost` or `127.0.0.1`. To put it online, with a login for the operator, follow [docs/deploy.md](docs/deploy.md).
 
 ## The seven rules
 
