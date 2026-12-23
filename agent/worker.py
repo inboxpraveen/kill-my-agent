@@ -17,13 +17,14 @@ from agent.config import Config
 from agent.model import ModelError, choose_model
 from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
 from agent.prompts import REMINDER, SYSTEM
-from agent.tools import run_tool
+from agent.tools import for_the_model, run_tool
 from engine import budget, ledger
 from engine.lease import Lease, LeaseLost, claim
 
 log = logging.getLogger("worker")
 
 IDLE_SECONDS = 0.3
+MODEL_FAILURES = 4  # in one run, before it goes to a person
 
 
 class Worker:
@@ -99,7 +100,7 @@ class Worker:
         system = SYSTEM.format(shop_name=shop["name"], order_id=run["order_id"])
         messages = [{"role": "system", "content": system}, {"role": "user", "content": run["message"]}]
         for message in history:
-            messages.append(message)
+            messages.append(for_the_model(message))
             if message["role"] == "assistant" and not message.get("tool_calls"):
                 messages.append({"role": "user", "content": REMINDER})
         return self._ask_model(lease, run, messages)
@@ -109,10 +110,15 @@ class Worker:
         reserved = model.most_tokens(messages)
         daily = self.config.daily_tokens
         with self._hold(lease, model.timeout) as conn:
+            # The token budget alone doesn't end this if the calls cost nothing.
+            calls, failures = budget.tries(conn, run["id"])
+            if calls >= model.most_calls:
+                ledger.escalate(conn, run["id"], "The model took too many turns.")
+                return True
             if model.costs_money and daily and budget.used_today(conn) + reserved > daily:
                 ledger.escalate(conn, run["id"], "The arena has used up its model tokens for today.")
                 return True
-            call_id = budget.reserve(conn, run["id"], reserved)
+            call_id = budget.reserve(conn, run["id"], reserved, free=not model.costs_money)
             if call_id is None:
                 ledger.escalate(conn, run["id"], "The next model call might not fit the token budget.")
                 return True
@@ -120,14 +126,15 @@ class Worker:
         try:
             reply = model.reply(messages)
         except ModelError as error:
-            # Never charge less than the reservation, so a broken model runs out of budget.
-            with self._hold(lease) as conn:
-                budget.settle(conn, call_id, max(reserved, error.used_tokens or 0))
+            pause = 2**failures
+            with self._hold(lease, pause) as conn:
+                if error.used_tokens is not None:  # otherwise the whole reservation stays charged
+                    budget.settle(conn, call_id, error.used_tokens)
                 ledger.event(conn, run["id"], "model_failed", error=str(error))
-                if model.repeats_itself:
-                    ledger.escalate(conn, run["id"], "The next tool call in the script can't be used.")
+                if failures + 1 >= MODEL_FAILURES:
+                    ledger.escalate(conn, run["id"], "The model kept failing.")
                     return True
-            time.sleep(1)
+            time.sleep(pause)
             return False
         self.checkpoint(run["id"], "after_model")
         with self._hold(lease) as conn:

@@ -226,9 +226,11 @@ def create_run(new: NewRun):
 def scripted(call: ToolCall, order_id: str) -> dict:
     """"$ORDER" stands for the run's own order, whose ID may not exist until now."""
     arguments = {name: order_id if value == "$ORDER" else value for name, value in call.arguments.items()}
-    if len(json.dumps(arguments)) > MAX_ARGUMENTS:
+    # Kept as text, like a real model sends it. Postgres would write a number like 1e-300 out in full.
+    text = json.dumps(arguments)
+    if len(text) > MAX_ARGUMENTS:
         raise HTTPException(422, "The arguments are too long once $ORDER is filled in.")
-    return {"name": call.name, "arguments": arguments}
+    return {"name": call.name, "arguments": text}
 
 
 def list_runs():

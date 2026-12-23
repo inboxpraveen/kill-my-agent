@@ -103,8 +103,8 @@ def supervise_forever(dsn: str, env: dict) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     dsn = os.environ["KMA_CHAOS_DSN"]
-    # The extra worker only finishes refunds. It never waits on the model, so approved
-    # money keeps moving when the model endpoint hangs and ties up all the others.
+    # The extra worker takes nothing that has to wait for the model, so approved money and visitors
+    # who are the model themselves keep moving when the endpoint hangs and ties up all the others.
     workers = [{}] * int(os.environ.get("KMA_WORKERS", "2")) + [{"KMA_REFUNDS_ONLY": "1"}]
     for env in workers:
         threading.Thread(target=supervise_forever, args=(dsn, env)).start()

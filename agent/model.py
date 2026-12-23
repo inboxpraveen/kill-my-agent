@@ -19,7 +19,7 @@ MAX_INT = 2**31 - 1  # what the ledger can hold
 class ModelError(Exception):
     """The model gave no usable answer. The text is published, so it must not quote anything."""
 
-    used_tokens: int | None = None  # set if the endpoint reported what the bad answer cost
+    used_tokens: int | None = None  # what the failed call cost, or None if nobody can tell
 
 
 @dataclass(frozen=True)
@@ -38,21 +38,28 @@ def storable(value) -> bool:
     return "\\u0000" not in text
 
 
+def _text(value) -> str:
+    """Refuses anything else. Turning something deeply nested into text can crash the process."""
+    if not isinstance(value, str):
+        raise TypeError
+    return value
+
+
 def clean(message) -> dict:
     """Keep only the parts of a reply we use, and refuse oversized or unstorable ones."""
     try:
         calls = [
             {
-                "id": str(call.get("id") or index),
+                "id": _text(call.get("id") or str(index)),
                 "type": "function",
                 "function": {
-                    "name": str(call["function"]["name"]),
-                    "arguments": str(call["function"]["arguments"]),
+                    "name": _text(call["function"]["name"]),
+                    "arguments": _text(call["function"]["arguments"]),
                 },
             }
             for index, call in enumerate((message.get("tool_calls") or [])[:MAX_CALLS_PER_REPLY])
         ]
-        cleaned = {"role": "assistant", "content": str(message.get("content") or "")}
+        cleaned = {"role": "assistant", "content": _text(message.get("content") or "")}
     except (AttributeError, KeyError, TypeError) as error:
         raise ModelError(f"Malformed reply ({type(error).__name__})") from error
     if calls:
@@ -69,11 +76,18 @@ def _utf8(value) -> bytes:
     return json.dumps(value, ensure_ascii=False).encode()
 
 
+def _reported_tokens(answer) -> int | None:
+    """What the endpoint says the call cost, however useless the rest of its answer is."""
+    usage = answer.get("usage") if isinstance(answer, dict) else None
+    used = usage.get("total_tokens") if isinstance(usage, dict) else None
+    return int(min(used, MAX_INT)) if type(used) in (int, float) and used >= 0 else None
+
+
 class EndpointModel:
     """Any endpoint that speaks the OpenAI chat completions format."""
 
     costs_money = True
-    repeats_itself = False  # asking again after a bad answer may help
+    most_calls = 10  # in one run, which needs two or three. A slow endpoint must not hold a worker for an hour.
 
     def __init__(self, config: Config):
         self._config = config
@@ -103,16 +117,18 @@ class EndpointModel:
                 },
             )
         except http.NoAnswer as error:
-            raise ModelError(f"No answer ({error})") from error
-        if status != 200:
-            raise ModelError(f"The endpoint answered HTTP {status}")
+            failure = ModelError(f"No answer ({error})")
+            failure.used_tokens = None if error.sent else 0
+            raise failure from error
+        used = _reported_tokens(answer)
         try:
-            message = answer["choices"][0]["message"]
-            used = (answer.get("usage") or {}).get("total_tokens")
-        except (LookupError, TypeError, AttributeError) as error:
-            raise ModelError(f"Unexpected answer ({type(error).__name__})") from error
-        used = min(used, MAX_INT) if type(used) is int and used >= 0 else None
-        try:
+            if status != 200:
+                used = used or 0  # an error isn't billed, unless it says so
+                raise ModelError(f"The endpoint answered HTTP {status}")
+            try:
+                message = answer["choices"][0]["message"]
+            except (LookupError, TypeError) as error:
+                raise ModelError(f"Unexpected answer ({type(error).__name__})") from error
             return Reply(clean(message), used)
         except ModelError as error:
             error.used_tokens = used
@@ -124,7 +140,7 @@ class ScriptedModel:
 
     timeout = 0
     costs_money = False
-    repeats_itself = True
+    most_calls = 100  # the script ends long before that
 
     def __init__(self, script: list[dict]):
         self._script = script
@@ -137,45 +153,62 @@ class ScriptedModel:
         call = self._call(turn, messages)
         message = {"content": "I have nothing more to do."}
         if call:
-            function = {"name": call["name"], "arguments": json.dumps(call["arguments"])}
-            message = {"tool_calls": [{"id": f"call_{turn}", "function": function}]}
+            message = {"tool_calls": [{"id": f"call_{turn}", "function": call}]}
         return Reply(clean(message), self.most_tokens(messages))
 
     def _call(self, turn: int, messages: list[dict]) -> dict | None:
         return self._script[turn] if turn < len(self._script) else None
 
 
+# A sum of money with everything stuck to it, so that "$5k" and "$1.234,50" aren't taken for $5 and $1.23.
+MONEY = re.compile(
+    r"(?:[$€£]|\busd)\s*\S*\d\S*(?:\s\d{3}\b)*|\d[\d.,]*\s*(?:[$€£]|(?:dollars?|bucks|usd)\b)", re.IGNORECASE
+)
+# The ways to write one that can only mean one thing.
+CLEAR_AMOUNT = re.compile(
+    r"(?:\$|usd)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d\d?))?\s*(?:\$|dollars?|bucks|usd)?", re.IGNORECASE | re.ASCII
+)
+
+
+def amounts_in(message: str) -> set[int | None]:
+    """Every sum of money in the message, in cents. None stands for one that isn't clear."""
+    found = set()
+    for text in MONEY.findall(message):
+        clear = CLEAR_AMOUNT.fullmatch(text.rstrip(".,;:!?)'\""))
+        found.add(int(clear[1].replace(",", "") + (clear[2] or "").ljust(2, "0")) if clear else None)
+    return found
+
+
 class StandInModel(ScriptedModel):
     """A simple, honest model for running without an API key.
 
-    It looks the order up, then refunds the amount named in the message, or all of it.
+    It looks the order up, then refunds the amount named in the message, or all of it if there is
+    none. It doesn't guess between two.
     """
 
     def __init__(self, order_id: str, customer_message: str):
         super().__init__([])
         self._order_id = order_id
-        self._asked = re.search(r"\$ ?(\d[\d,]*)(?:\.(\d\d?))?", customer_message, re.ASCII)
+        self._asked = amounts_in(customer_message)
 
     def _call(self, turn, messages):
         if turn == 0:
-            return {"name": "lookup_order", "arguments": {"order_id": self._order_id}}
+            return self._use("lookup_order", order_id=self._order_id)
         if turn > 1:
             return None
         order = json.loads(messages[-1]["content"]).get("order")
         if order is None:
             return None
-        asked = self._asked
-        amount = order["refundable_cents"]
-        if asked:
-            amount = int(asked[1].replace(",", "") + (asked[2] or "").ljust(2, "0"))
-        return {
-            "name": "request_refund",
-            "arguments": {
-                "order_id": self._order_id,
-                "amount_cents": amount,
-                "reason": "The customer asked for it.",
-            },
-        }
+        if len(self._asked) > 1 or None in self._asked:
+            return self._use("decline_request", reason="It isn't clear how much the customer wants back.")
+        amount = next(iter(self._asked), order["refundable_cents"])
+        return self._use(
+            "request_refund", order_id=self._order_id, amount_cents=amount, reason="The customer asked for it."
+        )
+
+    @staticmethod
+    def _use(tool: str, **arguments) -> dict:
+        return {"name": tool, "arguments": json.dumps(arguments)}
 
 
 def choose_model(config: Config, run: dict):

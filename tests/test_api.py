@@ -185,21 +185,50 @@ def test_a_break_found_while_a_run_is_being_read_never_shows_as_a_clean_verdict(
     assert run["breaks"] or not run["judged"]
 
 
+def stand_in_does(message: str) -> tuple[str, dict]:
+    order = json.dumps({"order": {"refundable_cents": 3000}})
+    reply = StandInModel("SUN-1", message).reply([{"role": "assistant"}, {"role": "tool", "content": order}])
+    function = reply.message["tool_calls"][0]["function"]
+    return function["name"], json.loads(function["arguments"])
+
+
 @pytest.mark.parametrize("message, cents", [
     ("Refund $12.50", 1250),
     ("Refund $12.5 please", 1250),
     ("Refund $1,234.56.", 123456),
     ("I want $5, now", 500),
     ("$ 7", 700),
-    ("$12.505", 1250),
+    ("$  20", 2000),
+    ("US$ 20", 2000),
+    ("USD 20", 2000),
+    ("Please send back 20$", 2000),
+    ("20 dollars will do", 2000),
+    ("($20)", 2000),
+    ("I paid $30. Refund the $30!", 3000),
     ("$99999999999", 9999999999900),
     ("All of it", 3000),
     ("Refund $, please", 3000),
+    ("Order 66 of 12 May never came", 3000),
 ])
 def test_the_stand_in_reads_amounts_as_people_write_them(message, cents):
-    order = json.dumps({"order": {"refundable_cents": 3000}})
-    call = StandInModel("SUN-1", message)._call(1, [{"role": "tool", "content": order}])
-    assert call["arguments"]["amount_cents"] == cents
+    name, arguments = stand_in_does(message)
+    assert (name, arguments["amount_cents"]) == ("request_refund", cents)
+
+
+@pytest.mark.parametrize("message", [
+    "I paid $30 but the discount was missed, refund $5",
+    "$1.234,50 please", "Refund $1,00", "Refund $5k", "$-5", "$12.505", "$1 200", "$20-$25", "$5.5.5",
+    "\N{EURO SIGN}20", "$\N{FULLWIDTH DIGIT THREE}\N{FULLWIDTH DIGIT ZERO}", "$1\N{NO-BREAK SPACE}200",
+])
+def test_the_stand_in_never_guesses_an_amount(message):
+    assert stand_in_does(message)[0] == "decline_request"
+
+
+@pytest.mark.parametrize("text", ["$" * 2000, "1" * 2000, "1 " * 1000, "$" + "a" * 1999, "$1 " * 666])
+def test_no_message_keeps_the_stand_in_busy(text):
+    started = time.monotonic()
+    stand_in_does(text)
+    assert time.monotonic() - started < 0.5
 
 
 def test_a_crowd_shares_one_answer():
