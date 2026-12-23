@@ -62,6 +62,7 @@ def test_odd_run_ids_do_not_exist(url, run_id):
     scripted('{"order_id": "' + "x" * 5000 + '"}'),
     scripted('{"order_id": ' + "[" * 90000 + "]" * 90000 + "}"),
     scripted('{"amount_cents": ' + "9" * 5000 + "}"),
+    b'{"shop": "sunny", "message": "hi", "script": [{"name": "\\u0000", "arguments": {}}]}',
 ])
 def test_bad_requests_are_refused(url, body):
     status, answer = send(f"{url}/api/runs", body)
@@ -80,6 +81,35 @@ def test_huge_bodies_are_refused_unread(url, header, value, status):
     connection.endheaders()
     assert connection.getresponse().status == status  # it answered without any body arriving
     connection.close()
+
+
+def test_a_body_with_two_lengths_cannot_hide_its_size(url):
+    """h11 goes by the chunks and ignores the length, so the length can say anything."""
+    host, port = urlsplit(url).netloc.split(":")
+    with socket.create_connection((host, int(port)), timeout=10) as connection:
+        connection.sendall(
+            b"POST /api/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        assert b" 411 " in connection.recv(1000)  # it answered without any body arriving
+
+
+@pytest.mark.parametrize("site, status", [
+    ("cross-site", 403), ("same-site", 403), ("same-origin", 409), ("none", 409),
+])
+def test_another_web_page_cannot_press_the_buttons(url, site, status):
+    """The local page has no key. Without this, any page the owner visits could act as the operator."""
+    run_id = submit()
+    assert send(f"{url}/api/runs/{run_id}/resolution", b"", {"Sec-Fetch-Site": site})[0] == status
+
+
+@pytest.mark.parametrize("host, status", [
+    ("evil.example", 403), ("evil.example:8000", 403), ("localhost.evil.example", 403),
+    ("localhost:8000", 200), ("LOCALHOST", 200), ("127.0.0.1", 200),
+])
+def test_without_a_key_it_only_answers_to_localhost(url, host, status):
+    """Any domain can be pointed at 127.0.0.1, and a page there would count as our own."""
+    assert send(f"{url}/api/setup", headers={"Host": host})[0] == status
 
 
 @pytest.mark.parametrize("body", [b'{"approved": NaN}', b'{"approved": "\\ud800"}', b"{}"])

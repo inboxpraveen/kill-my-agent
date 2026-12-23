@@ -21,13 +21,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from agent.checkpoints import CHECKPOINTS
 from agent.config import Config
 from agent.model import MAX_ARGUMENTS, storable
 from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
-from api.visitors import PUBLIC, RateLimit, is_operator, operator_only
+from api.visitors import PUBLIC, RateLimit, is_operator, operator_only, sent_by_another_page
 from engine import ledger
 
 DSN = os.environ["KMA_API_DSN"]
@@ -49,10 +49,13 @@ rate_limit = RateLimit()
 
 @app.middleware("http")
 async def turn_away(request, call_next):
-    """Refuse huge bodies before reading them, and floods. uvicorn holds a body to its stated length."""
+    """Refuse other web pages, huge bodies before reading them, and floods."""
+    if sent_by_another_page(request):
+        return JSONResponse({"detail": "This only answers to its own page."}, 403)
     if request.method == "POST":
         length = request.headers.get("content-length", "")
-        if not length.isdigit():
+        # uvicorn holds a body to its stated length, unless it comes in chunks. Then it ignores the length.
+        if "transfer-encoding" in request.headers or not length.isdecimal():
             return JSONResponse({"detail": "Say how long the body is."}, 411)
         if int(length) > MAX_BODY:
             return JSONResponse({"detail": "That request is too big."}, 413)
@@ -84,8 +87,18 @@ def existing_run(run_id: str) -> str:
 RunId = Annotated[str, Depends(existing_run)]
 
 
+def check_storable(value):
+    if not storable(value):
+        raise ValueError("contains characters that can't be stored")
+    return value
+
+
+# Any text that ends up in the database.
+Text = Annotated[str, AfterValidator(check_storable)]
+
+
 class ToolCall(BaseModel):
-    name: str = Field(max_length=100)
+    name: Text = Field(max_length=100)
     arguments: dict
 
     @field_validator("arguments")
@@ -99,22 +112,15 @@ class ToolCall(BaseModel):
 
 class NewRun(BaseModel):
     shop: Literal["sunny", "moon"]
-    message: str = Field(min_length=1, max_length=2000)
+    message: Text = Field(min_length=1, max_length=2000)
     paid_cents: int = Field(3000, ge=1, le=1_000_000, description="Price of the new order")
-    order_id: str | None = Field(None, max_length=40, description="Reuse an order instead")
+    order_id: Text | None = Field(None, max_length=40, description="Reuse an order instead")
     kill_at: list[Literal[tuple(CHECKPOINTS)]] = Field(
         [], max_length=20, description="Repeat a checkpoint to kill there more than once"
     )
     script: list[ToolCall] | None = Field(
         None, max_length=20, description="Be the model: tool calls to use instead of asking one"
     )
-
-    @field_validator("message", "order_id")
-    @classmethod
-    def can_be_stored(cls, value):
-        if not storable(value):
-            raise ValueError("contains characters that can't be stored")
-        return value
 
     @field_validator("script")
     @classmethod
@@ -133,14 +139,7 @@ class Hiding(BaseModel):
 
 
 class Void(BaseModel):
-    reason: str = Field(min_length=1, max_length=500)
-
-    @field_validator("reason")
-    @classmethod
-    def can_be_stored(cls, value):
-        if not storable(value):
-            raise ValueError("contains characters that can't be stored")
-        return value
+    reason: Text = Field(min_length=1, max_length=500)
 
 
 # If this process freezes mid-transaction, Postgres lets go of its locks after 5 seconds.
