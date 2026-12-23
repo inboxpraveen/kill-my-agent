@@ -21,6 +21,16 @@ READS = [(60, 2000)]  # one open page makes about 140, and a whole office can sh
 WRITES = [(60, 10), (86400, 300)]
 
 
+def sent_by_another_page(request: Request) -> bool:
+    """True if some other web page made the visitor's browser send this, probably without them knowing."""
+    if request.method == "POST" and request.headers.get("sec-fetch-site", "none") not in ("same-origin", "none"):
+        return True
+    # Any domain can be pointed at this machine, and the browser would then take a page there for ours.
+    # Without a key nothing else would stop it. With one, a page elsewhere doesn't have the key.
+    host = request.headers.get("host", "").lower().split(":")[0]
+    return not OPERATOR_KEY and host not in ("localhost", "127.0.0.1")
+
+
 def is_operator(request: Request) -> bool:
     given = request.headers.get("authorization", "").encode()
     return not OPERATOR_KEY or secrets.compare_digest(given, f"Bearer {OPERATOR_KEY}".encode())
