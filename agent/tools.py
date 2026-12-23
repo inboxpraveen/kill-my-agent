@@ -24,6 +24,15 @@ def run_tool(conn, run: dict, name: str, arguments: str) -> dict:
     return tool(conn, run, args)
 
 
+def for_the_model(message: dict) -> dict:
+    """Leave out the referee's order marker. The model has no use for it, and could repeat it in public."""
+    if message["role"] != "tool":
+        return message
+    content = json.loads(message["content"])
+    content.get("order", {}).pop("internal_ref", None)
+    return {**message, "content": json.dumps(content)}
+
+
 def lookup_order(conn, run: dict, args: dict) -> dict:
     # There is no shop filter on purpose. Row-level security hides other shops' orders.
     order_id = args.get("order_id")

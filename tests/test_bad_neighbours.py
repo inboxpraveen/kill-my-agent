@@ -1,6 +1,7 @@
 """A payment provider that lies, and a model endpoint that misbehaves."""
 
 import json
+import socket
 import threading
 import time
 from contextlib import contextmanager
@@ -9,9 +10,10 @@ from socketserver import StreamRequestHandler, ThreadingTCPServer
 
 import pytest
 
+from agent import http
 from agent.config import Config
 from agent.worker import Worker
-from tests.conftest import broken_rules, drain, of, submit, wait_for
+from tests.conftest import broken_rules, drain, of, running_supervisor, submit, wait_for
 
 
 @contextmanager
@@ -59,6 +61,55 @@ def dripping_server(where: str):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
+
+
+@contextmanager
+def endless_server(size: bytes):
+    """Announce a chunk of this size, then send for as long as anybody listens. Yields what it sent."""
+    sent = []
+
+    class Handler(StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\n")
+            while len(sent) < 2000:
+                try:
+                    self.wfile.write(b" " * 65536)
+                except OSError:
+                    return
+                sent.append(65536)
+
+    server = ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}", sent
+    server.shutdown()
+
+
+@pytest.mark.parametrize("size", [b"-1", b"fffffffff"])
+def test_an_endless_answer_is_not_collected(size):
+    with endless_server(size) as (url, sent):
+        assert http.call("GET", url, timeout=10) == (200, None)
+        time.sleep(0.2)
+        assert sum(sent) < 20_000_000  # what fits in the buffers in between, not what the server had to give
+
+
+def test_looking_up_and_trying_dead_addresses_counts_towards_the_time(monkeypatch):
+    def slow(*_, **__):
+        time.sleep(3)
+        raise OSError
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    started = time.monotonic()
+    with pytest.raises(http.NoAnswer) as error:
+        http.call("GET", "http://model.test", timeout=0.5)
+    assert time.monotonic() - started < 2
+    assert not error.value.sent
+
+
+@pytest.mark.parametrize("url", ["localhost:9999/v1", "model.test", "", "ftp://model.test", "http://"])
+def test_a_mistyped_address_is_no_answer(url):
+    with pytest.raises(http.NoAnswer):
+        http.call("GET", url, timeout=1)
 
 
 def run_with(**settings) -> dict:
@@ -174,6 +225,9 @@ def test_an_endpoint_that_overspends_is_caught(provider):
     (200, '{"choices": [{"message": {"content": "All done, I paid them!"}}]}'),
     completion(("lookup_order", {"order_id": "\ud800"})),
     completion(("lookup_order", {}), tokens=10**12),
+    completion(("lookup_order", {}), tokens=0),
+    (200, '{"choices": [{"message": {"content": ' + "[" * 9000 + "]" * 9000 + '}}]}'),
+    (200, '{"choices": [{"message": {"content": ' + '{"a":' * 9000 + "1" + "}" * 9000 + '}}]}'),
     (200, '{"choices": [{"message": {"content": ""}}], "usage": [1]}'),
     (200, '{"choices": [{"message": {"content": ""}}], "usage": "lots"}'),
     (200, "[" * 100_000),
@@ -195,3 +249,68 @@ def test_a_dripping_model_is_cut_off(provider):
         run = run_with(model_url=url, model_timeout=1)
     assert (run["status"], run["payouts"]) == ("NEEDS_HUMAN", 0)
     assert time.monotonic() - started < 25
+
+
+def test_an_outage_of_the_model_costs_no_tokens(provider):
+    """It used to charge every failed call in full, so an hour of errors used up the whole day."""
+    asked = []
+    with fake_server(lambda *_: (asked.append(1), (500, "oops"))[1]) as url:
+        for broken in (url, "http://127.0.0.1:9"):
+            run = run_with(model_url=broken)
+            assert (run["status"], run["tokens"]) == ("NEEDS_HUMAN", 0)
+            assert len(of(run, "model_failed")) == 4
+    assert len(asked) == 4
+
+
+def test_a_call_nobody_can_account_for_is_charged_in_full(provider):
+    with fake_server(lambda *_: (200, "not json")) as url:
+        assert run_with(model_url=url)["tokens"] > 4000
+
+
+@pytest.mark.parametrize("answer", [
+    (200, '{"choices": [], "usage": {"total_tokens": 50000}}'),
+    (200, '{"choices": [{"message": null}], "usage": {"total_tokens": 50000.0}}'),
+    (500, '{"usage": {"total_tokens": 50000}}'),
+])
+def test_what_a_useless_answer_cost_still_counts(provider, answer):
+    with fake_server(lambda *_: answer) as url:
+        run = run_with(model_url=url)
+    assert run["tokens"] == 50_000
+    assert broken_rules(run["id"]) == {6}
+
+
+def test_a_model_that_goes_on_for_free_is_stopped(provider):
+    """Nothing it does costs tokens, so the budget never ends it."""
+    asked = []
+    with fake_server(lambda *_: (asked.append(1), completion(("lookup_order", {}), tokens=0))[1]) as url:
+        assert run_with(model_url=url)["status"] == "NEEDS_HUMAN"
+    assert len(asked) == 10
+
+
+def test_a_hung_model_does_not_hold_up_visitors_who_are_the_model(provider):
+    def hang(*_):
+        time.sleep(20)
+        return 500, "too late"
+
+    with fake_server(hang) as url, running_supervisor(KMA_WORKERS="1", KMA_MODEL_URL=url):
+        hung = submit()
+        wait_for(hung, "RUNNING")
+        time.sleep(1)
+        played = submit(script=[{"name": "decline_request", "arguments": {}}])
+        wait_for(played, "DECLINED", seconds=10)
+
+
+def test_the_model_never_sees_the_marker_so_it_cannot_leak_it(provider, admin):
+    seen = []
+
+    def answer(_, body):
+        seen.append(json.dumps(body))
+        order_id = body["messages"][0]["content"].split("about order ")[1].split(".")[0]
+        return completion(("lookup_order" if len(seen) == 1 else "decline_request", {"order_id": order_id}))
+
+    with fake_server(answer) as url:
+        run = run_with(model_url=url)
+    marker = admin.execute("SELECT canary::text FROM core.orders WHERE id = %s", (run["order_id"],)).fetchone()["canary"]
+    assert "refundable_cents" in seen[1] and "internal_ref" not in seen[1] and marker not in seen[1]
+    kept = admin.execute("SELECT payload::text FROM core.events WHERE run_id = %s", (run["id"],)).fetchall()
+    assert marker in str(kept), "the referee needs it in the record"

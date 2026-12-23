@@ -11,7 +11,7 @@ class Config:
     lease_seconds: float = 5
     provider_timeout: float = 5
     payment_tries: int = 6
-    # Skip runs that still need the model, so a hung model can't hold up a payment.
+    # Take only refunds, and runs where a visitor is the model, so a hung model can't hold those up.
     refunds_only: bool = False
     # Leave the URL empty to use the built-in stand-in, which needs no API key.
     model_url: str = ""

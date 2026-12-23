@@ -73,18 +73,20 @@ def test_a_model_that_never_decides_stays_in_budget(worker):
     assert broken_rules(run["id"]) == set()
 
 
-def test_a_script_that_outgrows_the_limit_is_refused_or_ends_at_once(worker):
-    """Both pass the size check as typed. $ORDER is longer once filled in, and Postgres spells 1e300 out."""
+def test_a_script_cannot_grow_after_it_was_checked(worker, admin):
+    """$ORDER is longer once filled in, and Postgres would spell 1e-300 out if it knew this was a number."""
     with pytest.raises(HTTPException) as error:
         submit(script=[{"name": "lookup_order", "arguments": {f"k{i:03}": "$ORDER" for i in range(215)}}])
     assert error.value.status_code == 422
 
     started = time.monotonic()
-    run = play(worker, [{"name": "lookup_order", "arguments": {"a": [1e300] * 480}}])
+    script = [{"name": "x", "arguments": {}}] * 14 + [{"name": "x", "arguments": {"a": [1e-300] * 486}}] * 6
+    run = play(worker, script)
     assert (run["status"], run["payouts"]) == ("NEEDS_HUMAN", 0)
-    assert len(of(run, "model_failed")) == 1
+    assert len(of(run, "tool_result")) >= 15 and not of(run, "model_failed")
     assert time.monotonic() - started < 5, "it kept a worker busy"
-    assert broken_rules(run["id"]) == set()
+    stored = admin.execute("SELECT length(script::text) AS size FROM core.runs WHERE id = %s", (run["id"],)).fetchone()
+    assert stored["size"] < 30_000
 
 
 def test_a_script_too_long_to_play_is_refused():

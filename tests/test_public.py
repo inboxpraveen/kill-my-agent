@@ -110,7 +110,11 @@ def test_all_runs_together_stay_within_the_daily_tokens(provider, admin):
 
     with fake_server(answer) as url:
         worker = Worker(replace(Config.from_env(), model_url=url, daily_tokens=9000), "thrifty")
-        played = submit(script=[])  # being the model yourself costs nothing
+        # Neither the stand-in nor a visitor who is the model costs anything.
+        free = Worker(Config.from_env(), "free")
+        played = [submit() for _ in range(20)] + [submit(script=[])]
+        drain(free)
+        free.conn.close()
         runs = [submit() for _ in range(40)]
         drain(worker)
         worker.conn.close()
@@ -118,7 +122,7 @@ def test_all_runs_together_stay_within_the_daily_tokens(provider, admin):
     assert ends[0]["status"] == "DECLINED" and ends[-1]["status"] == "NEEDS_HUMAN"
     assert "tokens for today" in str(ends[-1]["trace"])
     used = admin.execute(
-        "SELECT sum(coalesce(used_tokens, reserved_tokens)) AS n FROM core.model_calls WHERE run_id <> %s", (played,)
+        "SELECT sum(coalesce(used_tokens, reserved_tokens)) AS n FROM core.model_calls WHERE run_id <> ALL(%s)", (played,)
     ).fetchone()["n"]
     assert used <= 9000
     assert len(asked) < len(runs)
