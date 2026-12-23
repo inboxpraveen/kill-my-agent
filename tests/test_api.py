@@ -250,6 +250,11 @@ def test_a_crowd_shares_one_answer():
     assert len(made) == 2
 
 
+def test_an_update_of_the_page_reaches_people_who_were_here_before(url):
+    with urllib.request.urlopen(url, timeout=10) as response:
+        assert response.headers["Cache-Control"] == "no-cache" and response.headers["ETag"]
+
+
 def test_the_board_works_over_http(url):
     assert send(f"{url}/api/scoreboard")[1]["runs"] >= 0
     assert isinstance(send(f"{url}/api/runs")[1], list)
