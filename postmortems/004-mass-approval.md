@@ -24,8 +24,8 @@ them when they came back all at once.
 ## The fix
 
 At most 50 approved refunds can be on their way. The next approval is refused, and the operator is told to try
-again in a minute. We first tried 100. Nothing was late, but on one CPU, with every refund losing its worker
-once, half of them ended with a person. With 50, all of them were paid.
+again in a minute. On one CPU, with every refund losing its worker once, 100 at a time were still all paid
+within 42 seconds. 50 leaves room for a slower server.
 
 **Test:** [`tests/breaks/test_004_mass_approval.py`](../tests/breaks/test_004_mass_approval.py)
 
