@@ -36,8 +36,8 @@ MAX_BODY = 200_000  # room for the largest valid request
 MAX_SCRIPT = 25_000  # characters. A longer one runs out of tokens before it ends.
 # When public. With more runs than this waiting, nobody's gets done in time.
 MAX_WAITING = 60
-# With more refunds than this approved and on their way, some would run out of time.
-MAX_APPROVED = 100
+# With more approved refunds than this on their way, and a kill for each, a small server runs out of time.
+MAX_APPROVED = 50
 # When public. Postgres stops for good on a full disk, so new runs are turned away long before.
 MAX_DATABASE = float(os.environ.get("KMA_MAX_DATABASE_GB", "2")) * 1e9
 MARKER = re.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -53,7 +53,7 @@ rate_limit = RateLimit()
 async def turn_away(request, call_next):
     """Refuse other web pages, huge bodies before reading them, and floods."""
     if sent_by_another_page(request):
-        return JSONResponse({"detail": "This only answers to its own page."}, 403)
+        return JSONResponse({"detail": "This only answers to its own page, and without an operator key only on localhost."}, 403)
     if request.method == "POST":
         length = request.headers.get("content-length", "")
         # uvicorn holds a body to its stated length, unless it comes in chunks. Then it ignores the length.

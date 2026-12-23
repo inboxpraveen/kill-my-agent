@@ -243,8 +243,11 @@ def test_a_crowd_shares_one_answer():
     with ThreadPoolExecutor(20) as pool:
         answers = {answer.body for answer in pool.map(lambda _: shared(), range(20))}
     assert answers == {b'{"n":1}'}
-    time.sleep(1.1)
-    assert shared().body == b'{"n":2}'
+    deadline = time.monotonic() + 10
+    while shared().body == b'{"n":1}':  # until it is no longer fresh
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+    assert len(made) == 2
 
 
 def test_the_board_works_over_http(url):

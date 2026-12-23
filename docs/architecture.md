@@ -22,19 +22,25 @@ Once a refund is in the ledger, the model is never asked again.
 - **Over-refunds and split refunds:** the gate locks the order, then counts everything paid or possibly paid. A database constraint and a trigger check it again.
 - **Other shops' data:** Postgres works out the shop from the lease. Row-level security hides the rest, even from a query with no filter.
 - **A frozen worker:** Postgres drops a transaction that sits idle for five seconds, and its locks go with it.
+- **A silent database:** the supervisor and the referee exit if a query never returns, and Docker starts them again.
 - **Slow answers:** calls to the provider and the model have a deadline for the whole exchange, so a slow drip of bytes can't hold a worker.
 - **Queueing:** the refund closest to its deadline goes first. Other runs go by age, but each lost worker after the first costs a run 20 seconds in the queue.
-- **A hung model:** one worker only finishes refunds and never waits for a model.
+- **A hung model:** one worker never waits for it. It takes refunds, and runs where a visitor is the model. Four failures or ten calls end a run.
+- **A mass approval:** at most 50 approved refunds can be on their way at once, because all of them have the same two minutes.
 - **Endless crashes:** after five attempts, or 75% of the time limit, the run goes to a person.
-- **A big model bill:** tokens are capped per run, and over all runs in 24 hours.
+- **A big model bill:** tokens are capped per run, and over all runs in 24 hours. Every token the endpoint reports counts, even if the rest of its answer is useless.
 - **Growing forever:** the referee checks whatever changed since its last sweep, and goes through all older runs a few at a time. The work per sweep stays the same however many runs there are.
 - **A crowd:** everybody watching the scoreboard shares one answer per second.
-- **A full disk:** new runs are refused long before that.
+- **A full disk:** new runs are refused long before that, and the logs have a maximum size.
+- **A full memory:** request bodies and answers have a maximum size. Each program has a limit too, so it can't take Postgres down with it.
+- **Another web page:** a page the owner has open can't press the buttons. The API only takes orders from its own page, and without a key it only answers to localhost.
 
 ## Who can touch what
 
 Each process has its own database login. The worker can't write approvals, change limits or budgets, edit
 the trace or see the provider's books. The referee can read everything and change only its own findings.
+
+Nobody can write the times that the rules are judged by, or change how a run ended. The database does that itself.
 
 ## Known limits
 
