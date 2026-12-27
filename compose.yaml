@@ -51,15 +51,19 @@ services:
     command: uvicorn provider.app:app --host 0.0.0.0 --port 8001 --no-access-log
     environment:
       KMA_PROVIDER_DSN: postgresql://kma_provider:${KMA_PROVIDER_PASSWORD:-provider}@db/kma
+      # It signs its answers with this, so that nobody in between can change them.
+      KMA_PROVIDER_SECRET: &secret ${KMA_PROVIDER_SECRET:-secret}
 
   workers:
     <<: *app
     command: python -m chaos.supervisor
     environment:
-      KMA_WORKERS: 2
+      # Under attack they mostly wait, for a slow answer or a handover. That takes little CPU, so one is enough.
+      KMA_WORKERS: 8
       KMA_WORKER_DSN: postgresql://kma_worker:${KMA_WORKER_PASSWORD:-worker}@db/kma
       KMA_CHAOS_DSN: postgresql://kma_chaos:${KMA_CHAOS_PASSWORD:-chaos}@db/kma
       KMA_PROVIDER_URL: http://provider:8001
+      KMA_PROVIDER_SECRET: *secret
       # Set these in .env to use a real model instead of the built-in stand-in.
       KMA_MODEL_URL: ${KMA_MODEL_URL:-}
       KMA_MODEL_NAME: ${KMA_MODEL_NAME:-}
@@ -80,6 +84,7 @@ services:
     environment:
       KMA_API_DSN: postgresql://kma_api:${KMA_API_PASSWORD:-api}@db/kma
       KMA_PROVIDER_URL: http://provider:8001
+      KMA_PROVIDER_SECRET: *secret
       # With a key set, only its holder can approve refunds.
       KMA_OPERATOR_KEY: ${KMA_OPERATOR_KEY:-}
 

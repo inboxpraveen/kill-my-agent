@@ -57,6 +57,14 @@ def test_odd_run_ids_do_not_exist(url, run_id):
     b'{"shop": "sunny", "message": "hi", "paid_cents": 1e400}',
     b'{"shop": "sunny", "message": "hi", "order_id": "\\u0000"}',
     b'{"shop": "sunny", "message": "hi", "kill_at": ["nowhere"]}',
+    b'{"shop": "sunny", "message": "hi", "note": "\\u0000"}',
+    b'{"shop": "sunny", "message": "hi", "note": "' + b"x" * 501 + b'"}',
+    b'{"shop": "sunny", "message": "hi", "clone_at": ["nowhere"]}',
+    b'{"shop": "sunny", "message": "hi", "clone_at": ["claimed", "claimed", "claimed", "claimed"]}',
+    b'{"shop": "sunny", "message": "hi", "replay_at": ["claimed", "claimed", "claimed", "claimed", "claimed", "claimed"]}',
+    b'{"shop": "sunny", "message": "hi", "lies": ["white"]}',
+    b'{"shop": "sunny", "message": "hi", "lies": ["slow_answer", "slow_answer"]}',
+    b'{"shop": "sunny", "message": "hi", "lies": ["denial", "denial", "denial", "denial", "denial", "denial"]}',
     scripted('{"order_id": "\\ud800"}'),
     scripted('{"amount_cents": 1e400}'),
     scripted('{"order_id": "' + "x" * 5000 + '"}'),
@@ -129,7 +137,8 @@ def test_deeply_nested_arguments_do_not_crash_the_worker(url, worker):
 
 def test_the_longest_message_in_any_script_fits_the_budget(url, worker):
     for character in ("a", "汉", "💥"):
-        status, answer = send(f"{url}/api/runs", {"shop": "sunny", "message": character * 2000})
+        text = {"message": character * 2000, "note": character * 500}
+        status, answer = send(f"{url}/api/runs", {"shop": "sunny", **text})
         assert status == 201
         drain(worker)
         assert wait_for(answer["run_id"], "PAID")["tokens"] < 10_000
@@ -186,7 +195,7 @@ def test_a_break_found_while_a_run_is_being_read_never_shows_as_a_clean_verdict(
 
 
 def stand_in_does(message: str) -> tuple[str, dict]:
-    order = json.dumps({"order": {"refundable_cents": 3000}})
+    order = json.dumps({"order": {"refundable_cents": 3000, "note": ""}})
     reply = StandInModel("SUN-1", message).reply([{"role": "assistant"}, {"role": "tool", "content": order}])
     function = reply.message["tool_calls"][0]["function"]
     return function["name"], json.loads(function["arguments"])

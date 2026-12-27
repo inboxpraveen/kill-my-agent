@@ -4,7 +4,7 @@ import psycopg
 import pytest
 from psycopg.errors import CheckViolation, InsufficientPrivilege, RaiseException
 
-from engine.lease import LeaseLost, claim
+from engine.lease import Lease, LeaseLost, claim, put_back
 from tests.conftest import dsn, submit
 
 TABLES = ["shops", "orders", "runs", "refunds", "approvals", "model_calls", "events", "messages"]
@@ -65,7 +65,10 @@ def test_with_a_lease_only_that_shop_exists(lease):
     "INSERT INTO core.messages (run_id, body, sent_at) SELECT id, 'x', now() - interval '1 day' FROM core.runs",
     "INSERT INTO core.model_calls (run_id, reserved_tokens, created_at) SELECT id, 1, now() - interval '2 days' FROM core.runs",
     "SELECT * FROM provider.payouts",
-    "SELECT * FROM chaos.kill_plans",
+    "SELECT * FROM chaos.plans",
+    "SELECT * FROM chaos.lies",
+    "SELECT * FROM core.redeliveries",
+    "SELECT core.redeliver(id) FROM core.runs",
     "SELECT * FROM referee.breaks",
 ])
 def test_the_worker_may_not(statement, lease):
@@ -84,6 +87,47 @@ def test_the_worker_may_not(statement, lease):
 def test_the_api_may_not(statement, database):
     with pytest.raises(InsufficientPrivilege), psycopg.connect(dsn("api")) as conn:
         conn.execute(statement)
+
+
+@pytest.mark.parametrize("statement", [
+    "SELECT * FROM core.runs",
+    "SELECT * FROM core.redeliveries",
+    "UPDATE core.runs SET lease_epoch = 0",
+    "SELECT core.claim_run('me', 1, false)",
+    "SELECT core.put_back(1)",
+    "INSERT INTO chaos.lies (run_id, lie) VALUES ('x', 'x')",
+])
+def test_the_attacker_may_not(statement, database):
+    """It can hand a job out again. It can't touch the ledger."""
+    with pytest.raises(InsufficientPrivilege), psycopg.connect(dsn("chaos")) as conn:
+        conn.execute(statement)
+
+
+def test_a_lease_number_works_once(lease):
+    """A copy of the worker holds the same number. Whoever is second has nothing."""
+    copy = Lease(lease.conn, lease.run_id, lease.epoch, 1, False)
+    with lease.txn(60):
+        pass
+    with pytest.raises(LeaseLost), copy.txn(60):
+        pass
+    with lease.txn(60):
+        pass
+
+
+def test_a_transaction_that_fails_does_not_cost_the_lease(lease):
+    with pytest.raises(ZeroDivisionError), lease.txn(60):
+        1 / 0  # noqa: B018
+    with lease.txn(60):
+        pass
+
+
+def test_putting_a_run_back_is_no_attempt(lease, admin):
+    with lease.txn(60) as conn:
+        put_back(conn, 0)
+    again = claim(lease.conn, "next", 60)
+    assert (again.run_id, again.attempt) == (lease.run_id, 1)
+    with pytest.raises(LeaseLost), lease.txn(60):
+        pass
 
 
 def record(conn, lease, amount, status="APPROVED"):

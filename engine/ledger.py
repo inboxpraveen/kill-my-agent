@@ -38,9 +38,12 @@ def load(conn, run_id: str) -> tuple[dict, dict | None]:
     return run, refund
 
 
-def short_of_time(conn, run_id: str) -> bool:
-    """True once an approved refund is too close to its time limit to risk another try."""
-    return conn.execute("SELECT core.short_of_time(%s) AS late", (run_id,)).fetchone()["late"]
+def failed_tries(conn, run_id: str) -> int:
+    """How often the provider left it open whether an approved refund was paid."""
+    row = conn.execute(
+        "SELECT count(*) AS n FROM core.events WHERE run_id = %s AND kind = 'payment_unknown'", (run_id,)
+    ).fetchone()
+    return row["n"]
 
 
 def record_refund(conn, run: dict, amount_cents: int, *, needs_approval: bool) -> None:

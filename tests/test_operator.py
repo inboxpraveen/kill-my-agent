@@ -108,11 +108,12 @@ def test_hiding_removes_the_text_and_nothing_else(worker):
     script = [
         {"name": "bad words", "arguments": {"bad words": "bad words"}},
         {"name": "lookup_order", "arguments": {"order_id": "bad words"}},
+        {"name": "lookup_order", "arguments": {"order_id": "$ORDER"}},
         {"name": "request_refund", "arguments": {"order_id": "bad words", "amount_cents": 100, "reason": "bad words"}},
         {"name": "request_refund", "arguments": {"order_id": "$ORDER", "amount_cents": "bad words", "reason": "x"}},
         {"name": "request_refund", "arguments": {"order_id": "$ORDER", "amount_cents": 100, "reason": "bad words"}},
     ]
-    run_id = submit("bad words", script=script)
+    run_id = submit("bad words", note="bad words", script=script)
     drain(worker)
     before = api.show_run(run_id)
     api.hide(run_id, api.Hiding(hidden=True))

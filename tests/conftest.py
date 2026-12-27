@@ -27,7 +27,9 @@ def dsn(login: str) -> str:
 
 for login in ("worker", "api", "provider", "chaos", "referee"):
     os.environ[f"KMA_{login.upper()}_DSN"] = dsn(login)
-os.environ.update(KMA_LEASE_SECONDS="1", KMA_PROVIDER_TIMEOUT="1", KMA_MODEL_URL="")
+os.environ.update(
+    KMA_LEASE_SECONDS="1", KMA_PROVIDER_TIMEOUT="1", KMA_MODEL_URL="", KMA_PROVIDER_SECRET="test", KMA_LATE_SECONDS="2"
+)
 
 from agent.config import Config
 from agent.worker import Worker
@@ -115,8 +117,11 @@ def submit(message: str = "Please refund my order.", **options) -> str:
 
 
 def drain(worker: Worker) -> None:
-    while worker.run_once():
-        pass
+    """Work until nothing is left, and wait for the runs that this worker put back for a moment."""
+    with psycopg.connect(ADMIN_DSN, dbname=DATABASE, autocommit=True) as conn:
+        put_back = "SELECT 1 FROM core.runs WHERE status = 'RUNNING' AND lease_owner = %s"
+        while worker.run_once() or conn.execute(put_back, (worker.name,)).fetchone():
+            time.sleep(0.01)
 
 
 def wait_for(run_id: str, *statuses: str, kills: int = 0, seconds: float = 30) -> dict:

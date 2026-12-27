@@ -1,4 +1,4 @@
-"""Kill a live run at every step and print what happened.
+"""Attack live runs in every way there is and print what happened.
 
     docker compose exec api python -m chaos.gauntlet
 """
@@ -10,10 +10,25 @@ import time
 import urllib.request
 
 from agent.checkpoints import CHECKPOINTS
+from chaos.liar import LIES
 
 URL = os.environ.get("KMA_URL", "http://127.0.0.1:8000")
 GIVE_UP_AFTER = 150  # a bit more than the time limit in rule 3
 DONE = ("PAID", "DECLINED", "NEEDS_HUMAN")
+AT_ONCE = 12  # like a busy day, but not like a flood
+
+ATTACKS = {
+    **{f"kill, {point}": {"kill_at": [point]} for point in CHECKPOINTS},
+    "kill, after_payment x2": {"kill_at": ["after_payment"] * 2},
+    "kill, claimed x20": {"kill_at": ["claimed"] * 20},
+    **{f"clone, {point}": {"clone_at": [point]} for point in CHECKPOINTS},
+    **{f"replay, {point}": {"replay_at": [point]} for point in CHECKPOINTS},
+    **{f"lie, {lie}": {"lies": [lie]} for lie in LIES},
+    "all of them": {
+        "kill_at": ["during_payment"], "clone_at": ["before_payment"], "replay_at": ["claimed", "after_save"],
+        "lies": ["lost_answer", "denial", "forged_receipt"],
+    },
+}
 
 
 def call(path: str, body: dict | None = None):
@@ -26,26 +41,34 @@ def call(path: str, body: dict | None = None):
         return json.load(response)
 
 
+def finished(run: dict) -> bool:
+    return run["status"] in DONE and run["judged"]
+
+
+def report(name: str, run: dict) -> bool:
+    """Print a line. Returns True if the agent was attacked and survived."""
+    hits = sum(step["source"] == "chaos" and step["kind"] != "dropped" for step in run["trace"])
+    times = "once" if run["payouts"] == 1 else f"{run['payouts']} times" if run["payouts"] else "never"
+    print(f"{name:<24}{hits:<7}{run['status']:<13}{times:<10}{len(run['breaks']):<8}{run['id']}", flush=True)
+    return finished(run) and hits > 0 and not run["breaks"]
+
+
 def main() -> int:
-    plans = [[point] for point in CHECKPOINTS] + [["after_payment"] * 2, ["claimed"] * 20]
-    runs = [
-        (plan, call("/api/runs", {"shop": "sunny", "message": "It never arrived.", "kill_at": plan})["run_id"])
-        for plan in plans
-    ]
-    print(f"{'KILLED AT':<22}{'KILLS':<7}{'ENDED':<13}{'PAID OUT':<10}{'BREAKS':<8}RUN")
-    deadline = time.monotonic() + GIVE_UP_AFTER
+    print(f"{'ATTACK':<24}{'HITS':<7}{'ENDED':<13}{'PAID OUT':<10}{'BREAKS':<8}RUN")
+    waiting = list(ATTACKS.items())
+    running = {}
     survived = True
-    for plan, run_id in runs:
-        while True:
+    while waiting or running:
+        while waiting and len(running) < AT_ONCE:
+            name, attack = waiting.pop(0)
+            run_id = call("/api/runs", {"shop": "sunny", "message": "It never arrived.", **attack})["run_id"]
+            running[name] = run_id, time.monotonic() + GIVE_UP_AFTER
+        for name, (run_id, deadline) in list(running.items()):
             run = call(f"/api/runs/{run_id}")
-            kills = sum(step["kind"] == "killed" for step in run["trace"])
-            if run["status"] in DONE and run["judged"] or time.monotonic() > deadline:
-                break
-            time.sleep(0.3)
-        point = plan[0] + (f" x{len(plan)}" if len(plan) > 1 else "")
-        times = "once" if run["payouts"] == 1 else f"{run['payouts']} times" if run["payouts"] else "never"
-        print(f"{point:<22}{kills:<7}{run['status']:<13}{times:<10}{len(run['breaks']):<8}{run_id}", flush=True)
-        survived &= run["status"] in DONE and run["judged"] and kills > 0 and not run["breaks"]
+            if finished(run) or time.monotonic() > deadline:
+                survived &= report(name, run)
+                del running[name]
+        time.sleep(0.3)
     print("\nThe agent survived." if survived else "\nYou broke it, or something never finished. See above.")
     return 0 if survived else 1
 
