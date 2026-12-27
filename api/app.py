@@ -419,7 +419,7 @@ def resolve(run_id: RunId):
         try:
             provider_ref = provider.find(refund)
             if provider_ref is None and not provider.can_repeat:
-                raise HTTPException(409, "The provider has no such payout. Asking for one now could pay twice.")
+                raise HTTPException(409, "The provider has no such payout. In hard mode nobody sends another request, because it could pay twice.")
             provider_ref = provider_ref or provider.pay(refund, on_sent=lambda: None)
         except PaymentUnknown:
             raise HTTPException(502, "The provider gave no clear answer. It is safe to try again.") from None

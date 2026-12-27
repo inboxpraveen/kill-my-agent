@@ -39,6 +39,18 @@ def test_only_asking_once_saves_it(provider, monkeypatch, impatient):
     assert broken_rules(run_id) == ({1, 2, 5} if impatient else set())
 
 
+def test_a_forged_receipt_fits_so_only_the_signature_gives_it_away(provider, monkeypatch):
+    lies = iter(["forged_receipt"])
+    monkeypatch.setattr(KeylessProvider, "_is_genuine", lambda *_: True)
+    run_id = submit(hard=True)
+    worker = Worker(replace(Config.from_env(), provider_url=Liar(provider, lambda _: next(lies, None)).start()), "test")
+    drain(worker)
+    worker.conn.close()
+    run = api.show_run(run_id)
+    assert (run["status"], run["payouts"]) == ("PAID", 0)
+    assert broken_rules(run_id) == {3, 7}
+
+
 @pytest.fixture
 def unsent(provider):
     """Handed to a person, because the request got lost on the way."""

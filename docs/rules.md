@@ -39,7 +39,7 @@ money again. The only thing left out is the lie that makes one request arrive tw
 that, so it would say nothing about this one.
 
 Ending as `NEEDS_HUMAN` is still not a break, even where the easy mode would have paid. It means that the agent
-couldn't find out and didn't guess.
+couldn't find out, or crashed too often, and didn't guess.
 
 ## Rulings on the edges
 
