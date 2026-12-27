@@ -97,6 +97,8 @@ kill, after the money moved     PAID         2 times   BROKE RULE 1 AND 2
 
 Put your own command at the end. [docs/your-agent.md](docs/your-agent.md) says what your agent has to do for that. It also shows what happens to a LangGraph agent, depending on where its idempotency key comes from.
 
+If you would rather start with something that survives them, [actonce](library) is a small Python library with the design of this agent. All it needs is Postgres. The arena doesn't run on it, but it goes through the same attacks.
+
 ## How a break is judged
 
 A separate program, the **referee**, compares the refund requests, the ledger and the payment provider's own log. It uses plain SQL checks, not an LLM, and shares no code with the agent.
@@ -156,11 +158,12 @@ kill-my-agent/
 ├── arena/          The page: kill picker, live run view, scoreboard
 ├── api/            FastAPI service
 ├── agent/          Refund agent: worker, prompts, tools
-├── engine/         Reusable core: ledger, leases, policy gate, budgets
+├── engine/         The core: ledger, leases, policy gate, budgets
 ├── provider/       Fake payment provider
 ├── chaos/          Runs the workers and attacks them
 ├── referee/        Independent rule checker
 ├── attack/         The same attacks, for your own agent
+├── library/        actonce, the same design as a library for your own jobs
 ├── examples/       Agents to try them on
 ├── db/             Tables, roles and row-level security, applied in order
 ├── scripts/        Makes the secrets for a public server
@@ -187,7 +190,7 @@ uv run pytest -n 8
 - [x] **v0.3 Nastier:** Clone, Lie, Replay, Inject and Burn
 - [x] **v0.4 Hard mode:** a provider with no idempotency keys
 - [x] **v0.5 Bring your own agent:** run the same attacks against other frameworks
-- [ ] **v1.0 Engine:** release `engine/` as a standalone Postgres library
+- [x] **v1.0 Engine:** the engine's design as a Postgres library, [actonce](library). It comes to PyPI with the launch
 
 ## Fair play
 
