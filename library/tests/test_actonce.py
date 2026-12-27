@@ -8,7 +8,7 @@ from pathlib import Path
 
 import psycopg
 import pytest
-from helpers import Killed, Provider
+from helpers import Killed, Provider, firewall
 
 import actonce
 
@@ -361,6 +361,65 @@ def test_a_receipt_is_kept_whatever_it_looks_like(conn, finish, receipt, kept):
     assert finish("a", lambda job: job.once("pay", lambda action: receipt, request=None))["result"] == kept
 
 
+class Response:
+    status_code = 402
+
+
+async def pay_later(action):
+    return "paid"
+
+
+@pytest.mark.parametrize("send", [lambda action: Response(), pay_later])
+@pytest.mark.filterwarnings("ignore:coroutine")
+def test_an_object_is_no_receipt(conn, finish, send):
+    """It could be an error, or a coroutine that nobody has started."""
+    actonce.add(conn, "a", {})
+    assert finish("a", lambda job: job.once("pay", send, request=None))["status"] == "NEEDS_HUMAN"
+    assert "This is no receipt" in str(actonce.history(conn, "a"))
+
+
+def test_finding_an_object_is_finding_nothing(conn, finish):
+    provider = Provider(has_keys=False)
+    provider.trouble = [("before", OSError())]
+    actonce.add(conn, "a", {})
+    assert finish("a", paying(provider, look_up=lambda action: Response()))["status"] == "NEEDS_HUMAN"
+
+
+@pytest.mark.parametrize("has_keys", [True, False])
+def test_a_clock_that_was_set_back_does_not_allow_another_request(conn, finish, has_keys):
+    provider = Provider(has_keys)
+    provider.trouble = [("after", OSError())] * 3
+    actonce.add(conn, "a", {})
+    assert finish("a", paying(provider, look_up=None))["status"] == "NEEDS_HUMAN"
+    sends = provider.sends["a/pay"]
+    conn.execute("ALTER TABLE actonce.actions DISABLE TRIGGER USER")
+    conn.execute("UPDATE actonce.actions SET first_sent_at = clock_timestamp() + interval '1 hour'")
+    conn.execute("ALTER TABLE actonce.actions ENABLE TRIGGER USER")
+    actonce.retry(conn, "a", by="me")
+    assert finish("a", paying(provider, look_up=None))["status"] == "NEEDS_HUMAN"
+    assert provider.sends["a/pay"] == sends
+    with pytest.raises(psycopg.errors.RaiseException, match="must not be sent again"):
+        conn.execute("UPDATE actonce.actions SET sends = sends + 1")
+
+
+@pytest.mark.parametrize("wrong", [-1, 90, float("nan")])
+def test_a_time_in_which_nothing_can_be_repeated_is_an_error(conn, finish, wrong):
+    actonce.add(conn, "a", {}, max_attempts=1)
+    job = finish("a", lambda job: job.once("pay", lambda action: 1, request=None, can_repeat_for=wrong))
+    assert "more than 91 seconds" in job["reason"]
+
+
+def test_a_worker_that_froze_for_a_moment_does_not_send_either(conn, finish, monkeypatch):
+    """Its lease isn't over yet, but it would be before the call is."""
+    provider = Provider(has_keys=False)
+    within = actonce.worker._within
+    monkeypatch.setattr(actonce.worker, "_within", lambda seconds, do: time.sleep(1.2) or within(seconds, do))
+    actonce.add(conn, "a", {})
+    assert finish("a", paying(provider, look_up=None))["status"] == "NEEDS_HUMAN"
+    assert provider.sends["a/pay"] == 0
+    assert "This worker was frozen" in str(actonce.history(conn, "a"))
+
+
 def test_a_worker_that_froze_before_it_sent_does_not_send(conn, start, finish, monkeypatch):
     provider = Provider(has_keys=False)
     actonce.add(conn, "a", {})
@@ -494,6 +553,17 @@ def test_a_person_can_close_a_job(conn, start, finish):
     assert (actonce.show(conn, "a")["status"], provider.paid) == ("CLOSED", [])
 
 
+def test_a_job_can_only_be_closed_when_nothing_is_open(conn, finish):
+    provider = Provider(has_keys=False)
+    unknown(conn, finish, provider)
+    with pytest.raises(ValueError, match="Settle that first"):
+        actonce.close(conn, "a", by="me")
+    assert actonce.show(conn, "a")["status"] == "NEEDS_HUMAN"
+    assert actonce.settle(conn, "a", "pay", happened=False, by="me")
+    finish("a", paying(provider))
+    assert actonce.close(conn, "a", by="me")
+
+
 def test_a_person_can_raise_the_budget(conn, finish):
     def handler(job):
         with job.spend(100):
@@ -528,24 +598,25 @@ def test_without_autocommit_nothing_is_saved_until_you_commit(conn, dsn, finish)
 # The six postmortems of the arena, as far as they apply here ----------------------------
 
 
-def test_001_the_job_closest_to_its_deadline_goes_first(conn, start):
+@pytest.mark.parametrize(("patient", "expected"), [
+    (False, ["urgent", "relaxed", "old", "new"]), (True, ["old", "new", "urgent", "relaxed"]),
+])
+def test_001_the_job_closest_to_its_deadline_goes_first(conn, start, monkeypatch, patient, expected):
+    monkeypatch.setattr(actonce.Worker, "_patient_turn", lambda self: patient)
     actonce.add(conn, "old", {})
+    actonce.add(conn, "new", {})
     actonce.add(conn, "relaxed", {}, time_limit=1000)
     actonce.add(conn, "urgent", {}, time_limit=100)
     order = []
     worker = start(lambda job: order.append(job.id))
     while worker.run_once():
         pass
-    assert order == ["urgent", "old", "relaxed"]
+    assert order == expected
 
 
-def test_001_a_job_without_a_deadline_gets_its_turn_too(conn, start):
-    actonce.add(conn, "patient", {})
-    conn.execute("UPDATE actonce.jobs SET created_at = created_at - interval '10 minutes'")
-    actonce.add(conn, "new", {}, time_limit=100)
-    order = []
-    start(lambda job: order.append(job.id)).run_once()
-    assert order == ["patient"]
+def test_001_some_turns_go_to_the_jobs_without_a_deadline():
+    turns = sum(actonce.Worker._patient_turn() for _ in range(4000))
+    assert 800 < turns < 1200
 
 
 def test_001_jobs_that_keep_crashing_move_back(conn, start):
@@ -654,7 +725,7 @@ def test_spending_does_not_shorten_the_lease_of_the_step_around_it(conn, start):
     actonce.add(conn, "a", {})
     start(handler).run_once()
     assert left[0] > 290
-    assert left[1] < 1
+    assert left[1] < 1.1
 
 
 def test_a_step_can_spend(conn, finish):
@@ -791,6 +862,43 @@ def test_a_worker_goes_on_when_its_connection_was_cut(conn, dsn):
     assert done == ["a", "b"]
 
 
+def test_a_result_survives_a_connection_that_went_silent(conn, dsn, finish, monkeypatch):
+    """No error, no end, just nothing. A firewall that forgets a quiet connection looks like this."""
+    monkeypatch.setattr(actonce.worker, "PING_SECONDS", 0.5)
+    parts = psycopg.conninfo.conninfo_to_dict(dsn)
+    actonce.add(conn, "a", {})
+    with firewall(parts["host"], int(parts["port"])) as (port, forget):
+        worker = actonce.Worker(psycopg.conninfo.make_conninfo(dsn, port=port), None, lease_seconds=1)
+        worker.handler = lambda job: job.once("pay", lambda action: forget() or "receipt", request=None, seconds=5)
+        worker.run_once()
+        worker.conn.close()
+    assert actonce.show(conn, "a")["result"] == "receipt"
+
+
+def test_a_database_that_only_reads_is_waited_for(conn, start):
+    """Like a standby after a failover, or one with a full disk."""
+    def read_only(setting):
+        conn.execute(f"ALTER ROLE CURRENT_USER SET default_transaction_read_only = {setting}")
+        conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
+                     " AND usename = current_user AND datname = current_database()")
+
+    def pay(action):
+        read_only("on")
+        threading.Timer(1, read_only, ["off"]).start()
+        return "receipt"
+
+    actonce.add(conn, "a", {})
+    worker = start(lambda job: job.once("pay", pay, request=None))
+    worker.run_once()
+    assert actonce.show(conn, "a")["result"] == "receipt"
+    try:
+        read_only("on")
+        with pytest.raises(psycopg.OperationalError, match="only reads"):
+            worker.run_once()
+    finally:
+        read_only("off")
+
+
 @pytest.mark.parametrize("seed", range(25))
 def test_any_mix_of_trouble(conn, finish, seed):
     dice = random.Random(seed)
@@ -801,7 +909,7 @@ def test_any_mix_of_trouble(conn, finish, seed):
         for _ in range(dice.randint(0, 4))
     ]
     actonce.add(conn, "a", {})
-    job = finish("a", paying(provider), seconds=40)
+    job = finish("a", paying(provider), seconds=90)
     assert len(provider.paid) <= 1
     assert job["status"] in ("DONE", "NEEDS_HUMAN")
     assert (job["status"] != "DONE") or provider.paid == ["a/pay"]

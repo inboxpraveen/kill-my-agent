@@ -6,6 +6,7 @@ answers again and carries on where the last one stopped.
 
 import logging
 import os
+import random
 import socket
 import threading
 import time
@@ -25,6 +26,8 @@ log = logging.getLogger("actonce")
 IDLE_SECONDS = 0.5
 FIRST_BREAK = 0.4  # after an action that ended with "I don't know". It doubles each time
 LONGEST_BREAK = 300
+PING_SECONDS = 3  # A connection that says nothing for that long is dead. Many firewalls drop quiet ones without a word
+PATIENT_TURNS = 4  # every fourth turn or so goes to the jobs without a deadline
 FROZEN_SECONDS = 5  # how long a worker may sit in an open transaction and do nothing
 
 
@@ -110,7 +113,8 @@ class Job:
         """Do something to the outside world at most once, and return the receipt.
 
         `send` does it. If it returns, it happened. If the first one raises `Refused`, it didn't. If it raises
-        anything else, nobody knows.
+        anything else, nobody knows. A receipt is a dict, a list, text or a number. An object, like the response
+        of an HTTP library, could just as well be an error, so that counts as "nobody knows" too.
 
         `look_up` finds out, and returns the receipt or None. None only means "not yet", and so does anything empty.
 
@@ -124,8 +128,10 @@ class Job:
         self._first_time(name)
         if "/" in name:
             raise ValueError("The name of an action can't have a slash in it, because it becomes part of the key")
-        if not can_repeat_for >= 0:
-            raise ValueError("can_repeat_for is a number of seconds")
+        # The key has to be known until the very end: after looking, a send that starts late, and takes its time.
+        lead = self._worker.lease_seconds + 3 * seconds
+        if not (can_repeat_for == 0 or can_repeat_for > lead):
+            raise ValueError(f"can_repeat_for is 0, or more than {lead:g} seconds. Or there is no time to repeat anything")
         with self._hold() as conn:
             action = self._intend(conn, name, as_json(request), can_repeat_for, needs_approval)
         if action["status"] == "DONE":
@@ -138,9 +144,8 @@ class Job:
 
         asked = Action(action["key"], action["request"])
         maybe_sent = action["status"] == "SENDING"
-        lease = self._worker.lease_seconds + seconds
-        # The key has to be known until the very end: after looking, a send that starts late, and takes its time.
-        may_send = not maybe_sent or action["age"] + lease + 2 * seconds < action["can_repeat_for"]
+        # If the clock of the database was set back, the age is wrong. It may even be negative.
+        may_send = not maybe_sent or 0 <= action["age"] < action["can_repeat_for"] - lead
         hopeless = not look_up and not (action["can_repeat_for"] and may_send)
         try:
             receipt = self._look(asked, look_up, seconds) if maybe_sent and look_up else None
@@ -151,7 +156,8 @@ class Job:
                 with self._hold(seconds, past_deadline=True) as conn:
                     self._update(conn, name, "status = 'SENDING', sends = sends + 1")
                     note(conn, self.id, "sending", action=name)
-                receipt = _within(seconds, lambda: _unless_late(began, lease, lambda: send(asked)))
+                in_time = self._worker.lease_seconds  # then all of the call fits into the lease
+                receipt = _receipt(_within(seconds, lambda: _unless_late(began, in_time, lambda: send(asked))))
         except Refused as error:
             if maybe_sent:
                 self._unknown(name, error, hopeless=hopeless)
@@ -162,10 +168,13 @@ class Job:
             raise
         except Exception as error:  # noqa: BLE001, because whatever it was, the other side may have done it
             self._unknown(name, error, hopeless=hopeless)
-        receipt = _receipt(receipt)
-        with self._hold() as conn:
-            self._update(conn, name, "status = 'DONE', receipt = %s", Jsonb(receipt))
-            note(conn, self.id, "done", action=name)
+        try:
+            with self._hold() as conn:
+                self._update(conn, name, "status = 'DONE', receipt = %s", Jsonb(receipt))
+                note(conn, self.id, "done", action=name)
+        except _TurnOver:
+            log.warning("%s of job %s has happened, but this worker can't save it. The receipt: %s", name, self.id, receipt)
+            raise
         return self._done(name, receipt)
 
     @contextmanager
@@ -293,7 +302,8 @@ class Job:
     def _look(self, asked: Action, look_up: Callable[[Action], JSON | None], seconds: float) -> JSON | None:
         with self._hold(seconds, past_deadline=True):
             pass
-        return _within(seconds, lambda: look_up(asked)) or None  # an empty list of payments is no payment
+        found = _within(seconds, lambda: look_up(asked))
+        return _receipt(found) if found else None  # an empty list of payments is no payment
 
     def _unknown(self, name: str, error: Exception, *, hopeless: bool) -> None:
         with self._hold() as conn:
@@ -383,7 +393,7 @@ class Worker:
             if row:
                 self._work(Job(self, row))
         except _DatabaseLost as lost:
-            raise psycopg.OperationalError(f"Lost the database: {lost.__cause__}") from lost
+            raise psycopg.OperationalError(f"Lost the database: {lost.__cause__ or 'it only reads'}") from lost
         return row is not None
 
     def _work(self, job: Job) -> None:
@@ -406,7 +416,7 @@ class Worker:
             pass
 
     def _claim(self) -> dict | None:
-        """Take the job that is closest to its deadline. One without a deadline counts as if it had ten minutes.
+        """Take the job that is closest to its deadline, or in some turns the oldest one that has none.
 
         Before that, hand over everything that ran out of attempts or time. All at once, because jobs that
         were added together also run out of time together. A job that keeps losing its worker moves back.
@@ -440,25 +450,36 @@ class Worker:
                   SELECT id FROM actonce.jobs
                   WHERE queue = %s AND status IN ('QUEUED', 'RUNNING') AND free_at <= clock_timestamp()
                     AND attempts < max_attempts
-                  ORDER BY coalesce(deadline, created_at + interval '10 minutes')
-                    + greatest(attempts - 1, 0) * interval '20 seconds'
+                  ORDER BY (deadline IS NULL) = %s DESC,
+                    coalesce(deadline, created_at) + greatest(attempts - 1, 0) * interval '20 seconds'
                   LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 RETURNING *
                 """,
-                (self.name, self.lease_seconds, self.queue),
+                (self.name, self.lease_seconds, self.queue, self._patient_turn()),
             ).fetchone()
             if row:
                 note(conn, row["id"], "claimed", worker=self.name, attempt=row["attempts"])
             return row
+
+    @staticmethod
+    def _patient_turn() -> bool:
+        return random.randrange(PATIENT_TURNS) == 0
 
     @contextmanager
     def _transaction(self) -> Iterator[psycopg.Connection]:
         """A transaction that doesn't outlive a worker that froze."""
         try:
             with self.conn.transaction():
-                # A worker that freezes in here would keep the job locked, lease or no lease.
-                self.conn.execute(f"SET LOCAL idle_in_transaction_session_timeout = '{FROZEN_SECONDS}s'")
+                # A worker that freezes in here would keep the job locked, lease or no lease. And what is about
+                # to be sent has to be on disk before it is.
+                self.conn.execute(
+                    """
+                    SELECT set_config('idle_in_transaction_session_timeout', %s, true),
+                      CASE current_setting('synchronous_commit') WHEN 'off' THEN set_config('synchronous_commit', 'on', true) END
+                    """,
+                    (f"{FROZEN_SECONDS}s",),
+                )
                 yield self.conn
         except psycopg.Error as error:
             if not self._answers():
@@ -466,7 +487,7 @@ class Worker:
             raise
 
     def _reconnect(self, until: float = 0) -> None:
-        """Make sure that there is a connection. Keep trying until then, and at least once."""
+        """Make sure that there is a connection that can write. Keep trying until then, and at least once."""
         error, tried = None, False
         while not self._answers():
             if tried and time.monotonic() > until:
@@ -480,12 +501,18 @@ class Worker:
                 error = problem
 
     def _answers(self) -> bool:
+        if self.conn.closed:
+            return False
+        self.conn.patience = min(PING_SECONDS, self.db_seconds)
         try:
-            if not self.conn.closed:
-                self.conn.execute("SELECT 1")
+            # After a failover, this can be a standby that only reads.
+            read_only = self.conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] == "on"
         except psycopg.Error:
+            read_only = True
+        self.conn.patience = self.db_seconds
+        if read_only:
             self.conn.close()
-        return not self.conn.closed
+        return not read_only
 
 
 class _Impatient(psycopg.Connection):
@@ -548,7 +575,9 @@ def _unless_late(began: tuple[float, float], seconds: float, do: Callable[[], JS
 
 
 def _receipt(value: JSON) -> JSON:
-    """It has happened, so the receipt is kept whatever it looks like. What JSON doesn't know becomes text."""
+    """It has happened, so a receipt is kept even if JSON doesn't know everything in it. That becomes text."""
+    if not isinstance(value, dict | list | tuple | str | int | float | None):
+        raise TypeError(f"This is no receipt, but {type(value).__name__}: {value!r}")
     try:
         return as_json(value, default=str)
     except (TypeError, ValueError, RecursionError):
