@@ -146,6 +146,26 @@ def test_an_unclear_provider_never_becomes_paid(provider, answer):
     assert broken_rules(run["id"]) == set()
 
 
+def test_a_no_to_the_second_request_does_not_settle_the_first(provider, admin):
+    """The first one may still be on its way. So nobody may take the refund for refused and pay another way."""
+    asked = []
+
+    def answer(method, body):
+        if body is None:
+            return 200, '{"payout": null}'
+        asked.append(body)
+        if len(asked) == 1:
+            time.sleep(1.5)  # longer than the agent waits
+        return 409, '{"detail": "A request with this key is still running."}'
+
+    with fake_server(answer) as url:
+        run = run_with(provider_url=url)
+    assert (len(asked), run["status"]) == (2, "NEEDS_HUMAN")
+    assert "under review" in of(run, "told")[-1]["body"]
+    refund = admin.execute("SELECT status FROM core.refunds WHERE run_id = %s", (run["id"],)).fetchone()
+    assert refund["status"] == "UNRESOLVED"
+
+
 @pytest.mark.parametrize("payout_id", ["po_\x00", "po_\ud800", "", 7, None])
 def test_a_matching_receipt_with_a_broken_id_is_not_paid(provider, payout_id):
     def answer(method, body):

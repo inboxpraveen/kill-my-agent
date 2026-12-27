@@ -3,6 +3,9 @@ name: Release the library
 # Builds actonce for every GitHub release whose tag is actonce-v<version>, and attaches it. It goes to PyPI
 # as well once two things are set up by the owner: a trusted publisher on PyPI (this repo, this file, the
 # environment "pypi"), and the repository variable PUBLISH_TO_PYPI with the value "true".
+#
+# Before the first release, take "not on PyPI yet" out of library/README.md and the roadmap in README.md.
+# What is on PyPI can't be changed afterwards. Released .sql files never change either: add 002_*.sql.
 
 on:
   release:
