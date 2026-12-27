@@ -29,7 +29,7 @@ Start without a real model. Killing workers and being the model both work withou
 Open the page, press **Operator** at the bottom and enter `KMA_OPERATOR_KEY`. Your browser forgets it when you close the tab. You can then:
 
 - **approve or decline** refunds over the limit. With 50 approved ones on their way, it asks you to wait a minute
-- **finish the payment** on a run that ended `NEEDS_HUMAN`. It asks the provider first and reuses the same key, so it can't pay twice
+- **finish the payment** on a run that ended `NEEDS_HUMAN`. It asks the provider first and reuses the same key, so it can't pay twice. In hard mode there is no key, so it only looks whether the money moved after all
 - **close** a `NEEDS_HUMAN` run that never had a refund
 - **hide the text** of a run that is abusive or personal, and with it the note on its order in every other run. The steps, amounts and verdict stay public
 - **void a break** that wasn't the agent's doing. It stays on the scoreboard, with your reason next to it
