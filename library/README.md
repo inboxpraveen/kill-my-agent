@@ -31,7 +31,7 @@ def refund(job):
         lambda action: bank.pay(action.request, idempotency_key=action.key),
         look_up=lambda action: bank.find(action.key),
         request={"order": job.data["order"], "cents": cents},
-        can_repeat=True,  # this bank pays once per key, however often it is asked
+        can_repeat_for=24 * 3600,  # this bank remembers a key for a day, and pays once for it
     )
 
     # Write to your own tables, exactly once.
@@ -52,9 +52,9 @@ The handler starts from the top every time. `step`, `once` and `write` then retu
 
 ## What it promises
 
-- **`once` acts at most once.** With `can_repeat=True` it may ask again, always with the same key. Without it, `send` is called one single time, and after that it only looks. The database refuses a second one.
+- **`once` acts at most once.** It never sends twice, unless you say for how long the other side recognizes a key and does nothing twice for it (`can_repeat_for`). After that it only looks. The database refuses anything else. [One gap](#what-you-have-to-know) is left, and only keys close it.
 - **The request can't change** once it is written down. Not after a crash, not after an approval, not by a model that changed its mind.
-- **No job gets lost.** Every one ends as `DONE` or `NEEDS_HUMAN`, as long as a worker runs and the job has a `time_limit` or ends by itself.
+- **No job gets lost.** As long as a worker runs, every job ends as `DONE`, or it waits for a person and says why.
 - **`write` is exactly once**, because your rows and the note that they are written commit together.
 
 It is not magic "exactly once" for the outside world. Nobody can promise that. If a request got lost and the other side can't be asked, the honest answer is `NEEDS_HUMAN`.
@@ -63,11 +63,13 @@ It is not magic "exactly once" for the outside world. Nobody can promise that. I
 
 | | |
 |---|---|
-| `job.step(name, do)` | Something with a result and no effect, like a model call. It may run again after a crash, but only one result is ever used |
+| `job.step(name, do)` | Something with a result and no effect, like a model call. It may run again after a crash, but only one result is ever used. Say so if it can take longer than a minute: `seconds=300` |
 | `job.once(name, send, ...)` | Something with an effect outside. See below |
 | `job.write(name, do)` | Writes to your own tables in the same database |
 | `job.spend(most)` | Reserves part of the job's `budget` before a call that costs something: `with job.spend(2000) as bill: ...; bill.used = 1312` |
 | `job.give_up(reason)` | Hands the job to a person |
+
+**Give everything a name of its own.** The name is how a job finds what it has done already. In a loop, put a number in it: `job.once(f"pay-{number}", ...)`. Using a name twice is an error.
 
 Use them only from the handler itself, not from threads and not inside of each other. The exception is `spend` inside of a `step`. Results have to fit into JSON.
 
@@ -76,40 +78,49 @@ Use them only from the handler itself, not from threads and not inside of each o
 `send` gets an `action` with a `key` and the `request`. There are three ways it can end:
 
 - **It returns.** Then it happened, and what it returns is the receipt.
-- **It raises `actonce.Refused`.** Then it didn't happen, for certain. `once` raises it again in your handler.
-- **It raises anything else, or takes longer than `seconds`.** Then nobody knows. The job takes a short break and tries to find out, six times over about 12 seconds.
+- **It raises `actonce.Refused`.** Then it didn't happen, for certain. `once` raises it again in your handler. This only counts for the first request. If one before it may have got through, a "no" doesn't settle anything.
+- **It raises anything else, or takes longer than `seconds` (30).** Then nobody knows. The job takes a short break and tries to find out, six times over about 12 seconds.
 
 `look_up` returns the receipt, or `None` for "not there yet". **Check in there that it is the receipt for this request.** If you leave it out and can't repeat either, one unclear answer is enough to need a person.
 
-Say `can_repeat=True` only if the other side really promises to do nothing twice for the same key. Many forget their keys after a day.
+`can_repeat_for` is in seconds. Set it only if the other side promises to do nothing twice for the same key, and to no more than the time it promises. Stripe, for example, may forget a key after 24 hours.
+
+The key is `<job ID>/<name>`. Two databases with the same job IDs make the same keys, so don't let staging and production share an account.
 
 ## People
 
 ```python
 job.once("pay", send, needs_approval=cents > 5000, ...)   # waits here, without keeping a worker busy
 
-actonce.waiting_for_people(conn)                          # what is waiting, and why
+actonce.waiting_for_people(conn)                      # what is waiting, why, and what exactly it would do
 actonce.approve(conn, "refund:order-17", "pay", by="Asha")
 actonce.decline(conn, "refund:order-17", "pay", by="Asha")
 
-actonce.retry(conn, "refund:order-17", by="Asha")         # look once more. Always safe
-actonce.settle(conn, "refund:order-17", "pay", {"id": "seen at the bank"}, by="Asha")   # it did happen
-actonce.settle(conn, "refund:order-17", "pay", None, by="Asha")                         # it never will
+# When nobody knows whether it happened:
+actonce.retry(conn, "refund:order-17", by="Asha")     # look once more. With budget=, it also gets a new budget
+actonce.settle(conn, "refund:order-17", "pay", happened=True, receipt={"id": "seen at the bank"}, by="Asha")
+actonce.settle(conn, "refund:order-17", "pay", happened=False, by="Asha")
 
-actonce.show(conn, "refund:order-17")                     # everything about it
-actonce.history(conn, "refund:order-17")                  # what happened, step by step
+actonce.close(conn, "refund:order-17", by="Asha")     # nothing more to do. It ends as CLOSED
+actonce.show(conn, "refund:order-17")                 # everything about it
+actonce.history(conn, "refund:order-17")              # what happened, step by step
 ```
 
-All of these use your connection, and so does `add`. Inside a transaction of yours they commit together with it, so an order and its job are saved together or not at all. Without `autocommit`, don't forget to commit.
+After `decline`, or `settle` with `happened=False`, the job goes on and `once` raises `Refused`. If your handler doesn't catch it, the job comes back to you, and you can close it.
 
-`time_limit` is in seconds. The job closest to its deadline goes first. One that has used up three quarters of its time and has no worker goes to a person, while there is still time to act.
+All of these use your connection, and so does `add`. They behave like any other statement on it: an order and its job are saved together or not at all, and without `autocommit` nothing is saved until you commit.
+
+`time_limit` is in seconds. The job closest to its deadline goes first, and one without a limit counts as if it had ten minutes. A job that has used up three quarters of its time and has no worker goes to a person, while there is still time to act. If the worker died in a slow `step`, that happens at the deadline at the latest, and after a slow `once` as soon as its time is up. While it waits for an approval the clock stands still, so nobody is reminded.
 
 ## What you have to know
 
+- **One gap is left.** Just before it sends, a worker checks that it still has the job. If it freezes right after that check, others look, find nothing, and a person may decide that it never happened. Then the worker wakes up and sends. An exact copy of a running worker, like a restored snapshot of its machine, can also send a second time from there. No program can close this gap from its own side. A provider with idempotency keys can.
 - **A dead worker's job waits.** The next one takes it after `lease_seconds` (10), plus `seconds` if the worker died during a slow call. Nobody can tell a dead worker from a slow one any sooner.
+- **Slow work belongs in a `step`.** If your handler does anything else for longer than `lease_seconds`, another worker takes over and starts again. After five attempts a person gets the job.
 - **`step` doesn't stop a function that hangs.** Another worker takes over the job, but that process is stuck. Give your model calls a timeout.
-- **`write` has to be quick.** A transaction in which nothing happens for 5 seconds is ended by Postgres.
+- **`write` has to be quick.** Postgres ends a transaction in which nothing happens for 5 seconds, and the worker gives up on a statement that takes longer than `db_seconds` (30).
 - **Changing a handler changes running jobs.** Names are how it finds what is done already. Give a new name to a step that means something else now.
+- **A deleted job is forgotten.** If you clean up `actonce.jobs`, only delete jobs whose ID can't come again. If it does, it pays again.
 - **Whoever has the database login can change the tables.** Triggers stop honest mistakes: a changed request, a second send, a job that is done and starts again. They don't stop somebody who wants to.
 - **It is not a workflow engine.** No timers, no branches, no async, no dashboard. If you need those, look at [DBOS](https://www.dbos.dev/) or [Temporal](https://temporal.io/).
 

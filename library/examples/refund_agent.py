@@ -38,9 +38,9 @@ def find(action: actonce.Action) -> dict | None:
 
 def refund(job: actonce.Job) -> str:
     # Where your model would look at the order. It is asked once, and the answer is remembered.
-    amount = job.step("decide", lambda: job.data["amount_cents"])
+    amount = job.step("decide", lambda: job.data["amount_cents"], seconds=5)
     receipt = job.once(
-        "pay", pay, look_up=find, can_repeat=HAS_KEYS, seconds=5,
+        "pay", pay, look_up=find, can_repeat_for=3600 if HAS_KEYS else 0, seconds=5,
         request={"reference": job.id, "order_id": job.data["order_id"], "amount_cents": amount},
     )
     return receipt["id"]

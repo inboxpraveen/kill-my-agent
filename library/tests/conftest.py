@@ -32,6 +32,17 @@ def dsn():
 
 
 @pytest.fixture
+def empty_dsn(dsn):
+    """A database of its own, without the tables."""
+    with psycopg.connect(ADMIN_DSN, autocommit=True) as admin:
+        admin.execute(f"CREATE DATABASE {NAME}_empty OWNER {NAME}")
+        try:
+            yield psycopg.conninfo.make_conninfo(dsn, dbname=f"{NAME}_empty")
+        finally:
+            admin.execute(f"DROP DATABASE {NAME}_empty WITH (FORCE)")
+
+
+@pytest.fixture
 def conn(dsn):
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute("DELETE FROM actonce.jobs")
