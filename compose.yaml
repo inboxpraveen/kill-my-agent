@@ -57,6 +57,9 @@ services:
   workers:
     <<: *app
     command: python -m chaos.supervisor
+    depends_on: &after-provider
+      migrate: { condition: service_completed_successfully }
+      provider: { condition: service_started }
     environment:
       # Under attack they mostly wait, for a slow answer or a handover. That takes little CPU, so one is enough.
       KMA_WORKERS: 8
@@ -78,6 +81,7 @@ services:
 
   api:
     <<: *app
+    depends_on: *after-provider
     # Caddy keeps idle connections for 2 minutes. If this closed them first, a request could get lost.
     command: uvicorn api.app:app --host 0.0.0.0 --port 8000 --no-access-log --timeout-keep-alive 130
     ports: ["127.0.0.1:8000:8000"]

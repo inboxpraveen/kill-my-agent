@@ -84,7 +84,7 @@ class Liar:
             timer.start()
             return None, False
         if lie == "forged_receipt":
-            receipt = self._receipt(run_id, headers)
+            receipt = self._receipt(run_id, headers, keyless=target.startswith("/keyless"))
             return forged(200, {"payout": receipt, "payouts": [receipt]}), False
         if lie == TWICE:
             forward()
@@ -102,8 +102,8 @@ class Liar:
         self._old_answer = answer
         return answer, lie == SLOW
 
-    def _receipt(self, run_id: str, headers: dict) -> dict:
-        key = headers.get("Idempotency-Key", f"refund:{run_id}")
+    def _receipt(self, run_id: str, headers: dict, keyless: bool) -> dict:
+        key = None if keyless else headers.get("Idempotency-Key", f"refund:{run_id}")
         return {"id": f"po_{secrets.token_hex(16)}", "idempotency_key": key, **self._asked.get(run_id, {})}
 
 

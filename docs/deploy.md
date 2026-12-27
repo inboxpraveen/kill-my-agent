@@ -47,7 +47,7 @@ For the same reason, don't switch a folder that already ran locally to public mo
 ## Updating
 
 ```bash
-git pull && docker compose build && docker compose stop api workers referee && docker compose up -d
+git pull && docker compose build && docker compose stop api workers referee provider && docker compose up -d
 ```
 
 If a new version needs a setting that your `.env` doesn't have yet, this stops at once and names it. Add a line with a long random text and run it again. v0.3 needs `KMA_PROVIDER_SECRET`.

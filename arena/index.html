@@ -279,12 +279,14 @@ function drawMoments() {
   $("disarm").hidden = !any;
 }
 
-$("hard").onchange = () => {
+function setMode() {
   const twice = $("lie").querySelector("[value=double_request]");
+  if (!twice) return;  // not loaded yet, and it runs again then
   twice.disabled = $("hard").checked;  // nobody could survive that one
   if (twice.disabled) lies = lies.filter((lie) => lie !== twice.value);
   drawMoments();
-};
+}
+$("hard").onchange = setMode;
 
 $("lie").onchange = () => {
   lies.push($("lie").value);
@@ -420,7 +422,7 @@ function verdict(run, attacks) {
   switch (run.status) {
     case "PAID": return ["PAID", `Paid ${run.payouts === 1 ? "once" : run.payouts + " times"}${survived}.${judged}`];
     case "NEEDS_HUMAN": {
-      const after = { PAID: run.hard ? " The payment turned up later." : " The operator then finished the payment.", CLOSED: " The operator then closed it." };
+      const after = { PAID: run.hard ? " The operator then found the payment." : " The operator then finished the payment.", CLOSED: " The operator then closed it." };
       return ["NEEDS_HUMAN", `Stopped for a person${survived}.${after[run.resolution] ?? ""}${judged}`];
     }
     case "DECLINED": return ["", `Declined${survived}.${judged}`];
@@ -430,15 +432,21 @@ function verdict(run, attacks) {
 }
 
 /* What only the operator can do. The server checks the key every time. */
+let refused = {};  // the last answer that was a no. The panel is built anew all the time, and it has to stay readable
+
 function press(label, look, path, body) {
   const button = el("button", look, label);
-  const problem = el("span", "error small");
+  const problem = el("span", "error small", refused.path === path ? refused.message : "");
   problem.setAttribute("role", "alert");
   button.type = "button";
   button.onclick = async () => {
     button.disabled = true;
+    refused = {};
     problem.textContent = "";
-    await api(path, typeof body === "function" ? body() : body).catch((error) => { problem.textContent = error.message; });
+    await api(path, typeof body === "function" ? body() : body).catch((error) => {
+      refused = { path, message: error.message };
+      problem.textContent = error.message;
+    });
     button.disabled = false;
     refreshRun();
     refreshBoard();
@@ -566,6 +574,7 @@ api("/api/setup").then((answer) => {
   $("shop").append(...setup.shops.map((shop) => { const o = el("option", "", shop.name); o.value = shop.id; return o; }));
   $("shop").onchange = drawLimit;
   $("lie").append(...Object.entries(setup.lies).map(([lie, text]) => { const o = el("option", "", text); o.value = lie; return o; }));
+  setMode();
   drawLimit();
   drawActions();
   drawMoments();
