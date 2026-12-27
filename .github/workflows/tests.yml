@@ -33,6 +33,35 @@ jobs:
       # Two processes, one inside the other, so this also shows that a kill reaches both.
       - run: uv run --no-project --python 3.12 python -m attack uv run examples/langgraph_agent.py --key job
 
+  library:
+    strategy:
+      matrix:
+        include:
+          - { postgres: 15, python: "3.11" }
+          - { postgres: 17, python: "3.13" }
+          - { postgres: 18, python: "3.14" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5544:5432"]
+        options: --health-cmd pg_isready --health-interval 1s --health-retries 60
+    env:
+      ACTONCE_DSN: postgresql://postgres:postgres@127.0.0.1:5544/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      # The package as others will get it, not the source.
+      - run: uv build library --out-dir dist
+      - run: uv venv installed --python ${{ matrix.python }}
+      - run: uv pip install --python installed dist/*.whl "psycopg[binary]" pytest pytest-xdist
+      - run: ../installed/bin/python -m pytest -n 4
+        working-directory: library
+      - run: installed/bin/python -m attack installed/bin/python library/examples/refund_agent.py
+      - run: installed/bin/python -m attack --hard installed/bin/python library/examples/refund_agent.py
+
   gauntlet:
     runs-on: ubuntu-latest
     timeout-minutes: 15
