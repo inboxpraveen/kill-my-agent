@@ -190,7 +190,7 @@ uv run pytest -n 8
 - [x] **v0.3 Nastier:** Clone, Lie, Replay, Inject and Burn
 - [x] **v0.4 Hard mode:** a provider with no idempotency keys
 - [x] **v0.5 Bring your own agent:** run the same attacks against other frameworks
-- [x] **v1.0 Engine:** the engine's design as a Postgres library, [actonce](library). It comes to PyPI with the launch
+- [x] **v1.0 Engine:** the engine's design as a Postgres library, [actonce](library). It isn't on PyPI yet
 
 ## Fair play
 

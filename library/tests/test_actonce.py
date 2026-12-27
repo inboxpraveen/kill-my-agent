@@ -553,15 +553,21 @@ def test_a_person_can_close_a_job(conn, start, finish):
     assert (actonce.show(conn, "a")["status"], provider.paid) == ("CLOSED", [])
 
 
-def test_a_job_can_only_be_closed_when_nothing_is_open(conn, finish):
+@pytest.mark.parametrize("receipt", [{"receipt": "by phone"}, None])
+def test_a_person_can_end_an_unclear_job_without_its_handler(conn, start, finish, receipt):
+    """If they paid by hand, a handler that tries another way would pay again."""
     provider = Provider(has_keys=False)
     unknown(conn, finish, provider)
-    with pytest.raises(ValueError, match="Settle that first"):
+    with pytest.raises(ValueError, match="unknown=True"):
         actonce.close(conn, "a", by="me")
     assert actonce.show(conn, "a")["status"] == "NEEDS_HUMAN"
-    assert actonce.settle(conn, "a", "pay", happened=False, by="me")
-    finish("a", paying(provider))
-    assert actonce.close(conn, "a", by="me")
+    assert actonce.close(conn, "a", by="me", unknown=True)
+    assert actonce.settle(conn, "a", "pay", happened=bool(receipt), receipt=receipt, by="me")
+    with pytest.raises(ValueError, match="Nothing is open"):
+        actonce.settle(conn, "a", "pay", happened=False, by="me")
+    assert not start(paying(provider)).run_once()
+    job = actonce.show(conn, "a")
+    assert (job["status"], job["actions"]["pay"]["status"]) == ("CLOSED", "DONE" if receipt else "REFUSED")
 
 
 def test_a_person_can_raise_the_budget(conn, finish):
