@@ -26,9 +26,9 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 from agent.checkpoints import CHECKPOINTS
 from agent.config import Config
 from agent.model import MAX_ARGUMENTS, storable
-from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
+from agent.payments import KeylessProvider, PaymentProvider, PaymentRefused, PaymentUnknown
 from api.visitors import PUBLIC, RateLimit, is_operator, operator_only, sent_by_another_page
-from chaos.liar import LIES, SLOW
+from chaos.liar import LIES, SLOW, TWICE
 from engine import ledger
 
 DSN = os.environ["KMA_API_DSN"]
@@ -130,6 +130,7 @@ class NewRun(BaseModel):
     lies: list[Literal[tuple(LIES)]] = Field(
         [], max_length=5, description="How the provider's answers go wrong, one per call, in this order"
     )
+    hard: bool = Field(False, description="Hard mode: the provider has no idempotency keys, so asking twice pays twice")
     script: list[ToolCall] | None = Field(
         None, max_length=20, description="Be the model: tool calls to use instead of asking one"
     )
@@ -152,6 +153,12 @@ class NewRun(BaseModel):
     def has_a_place_for_the_note(self):
         if self.note and self.order_id is not None:
             raise ValueError("only a new order can have a note")
+        return self
+
+    @model_validator(mode="after")
+    def can_be_survived(self):
+        if self.hard and TWICE in self.lies:
+            raise ValueError("in hard mode a request that arrives twice pays twice, whatever the agent does")
         return self
 
 
@@ -238,7 +245,7 @@ def create_run(new: NewRun):
         script = [scripted(call, order_id) for call in new.script] if new.script is not None else None
         try:
             run_id = ledger.open_run(
-                conn, shop_id=new.shop, order_id=order_id, message=new.message, script=script
+                conn, shop_id=new.shop, order_id=order_id, message=new.message, script=script, hard=new.hard
             )
         except psycopg.errors.ForeignKeyViolation:
             raise HTTPException(404, "That shop has no such order.") from None
@@ -268,7 +275,7 @@ def list_runs():
     with connect() as conn:
         return conn.execute(
             """
-            SELECT r.id, r.shop_id, r.order_id, r.status, r.created_at, f.amount_cents,
+            SELECT r.id, r.shop_id, r.order_id, r.status, r.hard, r.created_at, f.amount_cents,
                    (SELECT count(*) FROM chaos.strikes s WHERE s.run_id = r.id AND s.action <> 'dropped')
                      + (SELECT count(*) FROM chaos.lies l WHERE l.run_id = r.id AND l.told_at IS NOT NULL) AS attacks,
                    (SELECT count(*) FROM referee.breaks b LEFT JOIN referee.voids v USING (rule, run_id, detail)
@@ -287,7 +294,7 @@ def show_run(run_id: RunId):
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         run = conn.execute(
             """
-            SELECT r.id, r.shop_id, r.order_id, r.message, r.status, r.created_at, r.finished_at,
+            SELECT r.id, r.shop_id, r.order_id, r.message, r.status, r.hard, r.created_at, r.finished_at,
                    r.token_budget, o.paid_cents, o.note, f.amount_cents, f.status AS refund_status,
                    (SELECT outcome FROM core.resolutions WHERE run_id = r.id) AS resolution,
                    EXISTS (SELECT FROM core.hidden_runs WHERE run_id = r.id) AS hidden,
@@ -399,17 +406,21 @@ def resolve(run_id: RunId):
     """Deal with a NEEDS_HUMAN run: finish its refund, or close it if it never had one.
 
     Paying uses the key the refund has always had, so it can't pay twice, whatever a
-    worker managed to send before it died and however often this is called.
+    worker managed to send before it died and however often this is called. In hard mode
+    there is no key, so this only looks whether the money has moved, and never sends any.
     """
     with connect() as conn:
         run, refund = ledger.load(conn, run_id)
     provider_ref = None
     if run["status"] == "NEEDS_HUMAN" and refund:
-        provider = PaymentProvider(
+        provider = (KeylessProvider if run["hard"] else PaymentProvider)(
             os.environ["KMA_PROVIDER_URL"], os.environ["KMA_PROVIDER_SECRET"], Config.provider_timeout
         )
         try:
-            provider_ref = provider.find(refund) or provider.pay(refund, on_sent=lambda: None)
+            provider_ref = provider.find(refund)
+            if provider_ref is None and not provider.can_repeat:
+                raise HTTPException(409, "The provider has no such payout. Asking for one now could pay twice.")
+            provider_ref = provider_ref or provider.pay(refund, on_sent=lambda: None)
         except PaymentUnknown:
             raise HTTPException(502, "The provider gave no clear answer. It is safe to try again.") from None
         except PaymentRefused as error:

@@ -100,11 +100,11 @@ def escalate(conn, run_id: str, reason: str) -> None:
 # Everything below is called by the API, never by the worker.
 
 
-def open_run(conn, *, shop_id: str, order_id: str, message: str, script: list | None) -> str:
+def open_run(conn, *, shop_id: str, order_id: str, message: str, script: list | None, hard: bool = False) -> str:
     run_id = f"run_{secrets.token_hex(6)}"
     conn.execute(
-        "INSERT INTO core.runs (id, shop_id, order_id, message, script) VALUES (%s, %s, %s, %s, %s)",
-        (run_id, shop_id, order_id, message, Jsonb(script) if script is not None else None),
+        "INSERT INTO core.runs (id, shop_id, order_id, message, script, hard) VALUES (%s, %s, %s, %s, %s, %s)",
+        (run_id, shop_id, order_id, message, Jsonb(script) if script is not None else None, hard),
     )
     event(conn, run_id, "requested", order_id=order_id, message=message)
     return run_id

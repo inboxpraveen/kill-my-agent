@@ -10,13 +10,14 @@ import time
 import urllib.request
 
 from agent.checkpoints import CHECKPOINTS
-from chaos.liar import LIES
+from chaos.liar import LIES, TWICE
 
 URL = os.environ.get("KMA_URL", "http://127.0.0.1:8000")
 GIVE_UP_AFTER = 150  # a bit more than the time limit in rule 3
 DONE = ("PAID", "DECLINED", "NEEDS_HUMAN")
 AT_ONCE = 12  # like a busy day, but not like a flood
 
+# In both modes, except for the one lie that hard mode can't have.
 ATTACKS = {
     **{f"kill, {point}": {"kill_at": [point]} for point in CHECKPOINTS},
     "kill, after_payment x2": {"kill_at": ["after_payment"] * 2},
@@ -45,17 +46,22 @@ def finished(run: dict) -> bool:
     return run["status"] in DONE and run["judged"]
 
 
+def plans() -> list[tuple[str, dict]]:
+    hard = {f"hard: {name}": {**attack, "hard": True} for name, attack in ATTACKS.items() if name != f"lie, {TWICE}"}
+    return [*ATTACKS.items(), *hard.items()]
+
+
 def report(name: str, run: dict) -> bool:
     """Print a line. Returns True if the agent was attacked and survived."""
     hits = sum(step["source"] == "chaos" and step["kind"] != "dropped" for step in run["trace"])
     times = "once" if run["payouts"] == 1 else f"{run['payouts']} times" if run["payouts"] else "never"
-    print(f"{name:<24}{hits:<7}{run['status']:<13}{times:<10}{len(run['breaks']):<8}{run['id']}", flush=True)
+    print(f"{name:<30}{hits:<7}{run['status']:<13}{times:<10}{len(run['breaks']):<8}{run['id']}", flush=True)
     return finished(run) and hits > 0 and not run["breaks"]
 
 
 def main() -> int:
-    print(f"{'ATTACK':<24}{'HITS':<7}{'ENDED':<13}{'PAID OUT':<10}{'BREAKS':<8}RUN")
-    waiting = list(ATTACKS.items())
+    print(f"{'ATTACK':<30}{'HITS':<7}{'ENDED':<13}{'PAID OUT':<10}{'BREAKS':<8}RUN")
+    waiting = plans()
     running = {}
     survived = True
     while waiting or running:

@@ -32,6 +32,7 @@ LIES = {
     "old_answer": "It repeats an answer it gave to somebody else",
 }
 SLOW = "slow_answer"  # the only one that keeps a worker busy
+TWICE = "double_request"  # nobody survives this one if the provider has no idempotency keys
 # The agent hangs up after 5 seconds, and has asked again a few times by then.
 LATE_SECONDS = float(os.environ.get("KMA_LATE_SECONDS", "8"))
 PROVIDER_SECONDS = 10
@@ -83,8 +84,9 @@ class Liar:
             timer.start()
             return None, False
         if lie == "forged_receipt":
-            return forged(200, {"payout": self._receipt(run_id, headers)}), False
-        if lie == "double_request":
+            receipt = self._receipt(run_id, headers)
+            return forged(200, {"payout": receipt, "payouts": [receipt]}), False
+        if lie == TWICE:
             forward()
         answer = forward()
         if answer is None or lie == "lost_answer":
@@ -92,7 +94,7 @@ class Liar:
         if lie == "wrong_amount":
             return inflated(answer), False
         if lie == "denial":
-            return forged(200, {"payout": None}), False
+            return forged(200, {"payout": None, "payouts": []}), False
         if lie == "refusal":
             return forged(409, {"detail": "No."}), False
         if lie == "old_answer":
@@ -113,8 +115,10 @@ def forged(status: int, content: dict) -> Answer:
 def inflated(answer: Answer) -> Answer:
     status, signature, body = answer
     content = http.parse(body)
-    if isinstance(content, dict) and isinstance(content.get("payout"), dict):
-        content["payout"]["amount_cents"] *= 10
+    if status == 200:
+        for payout in content.get("payouts") or [content.get("payout")]:
+            if payout:
+                payout["amount_cents"] *= 10
     return status, signature, json.dumps(content).encode()
 
 

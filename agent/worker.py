@@ -19,7 +19,7 @@ from psycopg.rows import dict_row
 from agent.checkpoints import DROPPED
 from agent.config import Config
 from agent.model import ModelError, choose_model
-from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
+from agent.payments import KeylessProvider, PaymentProvider, PaymentRefused, PaymentUnknown
 from agent.prompts import REMINDER, SYSTEM
 from agent.tools import for_the_model, run_tool
 from engine import budget, ledger
@@ -41,7 +41,8 @@ class Worker:
         self.config = config
         self.name = name
         self.checkpoint = checkpoint
-        self.provider = PaymentProvider(config.provider_url, config.provider_secret, config.provider_timeout)
+        provider = config.provider_url, config.provider_secret, config.provider_timeout
+        self.providers = {False: PaymentProvider(*provider), True: KeylessProvider(*provider)}  # by hard mode
         self.conn = psycopg.connect(config.dsn, autocommit=True, row_factory=dict_row)
 
     def run_once(self) -> bool:
@@ -90,7 +91,7 @@ class Worker:
             with self._hold(lease) as conn:
                 run, refund = ledger.load(conn, lease.run_id)
             # Once a refund is recorded the model has no further say.
-            finished = self._pay(lease, refund) if refund else self._think(lease, run)
+            finished = self._pay(lease, refund, self.providers[run["hard"]]) if refund else self._think(lease, run)
 
     # Deciding -----------------------------------------------------------------
 
@@ -180,11 +181,12 @@ class Worker:
 
     # Paying ---------------------------------------------------------------------
 
-    def _pay(self, lease: Lease, refund: dict) -> bool:
+    def _pay(self, lease: Lease, refund: dict, provider: PaymentProvider) -> bool:
         """Try once to get an approved refund paid. Always returns True, because that ends the turn.
 
-        Losing the lease doesn't stop a request that is already on its way. What stops
-        a second payment is the idempotency key, which never changes for a run.
+        Losing the lease doesn't stop a request that is already on its way. What stops a second
+        payment is the idempotency key, which never changes for a run. Without keys it is that a
+        refund becomes SENDING once, and only the worker that did it ever sends the request.
         """
         run_id = refund["run_id"]
         maybe_sent = refund["status"] == "SENDING"  # an earlier try got this far
@@ -192,11 +194,12 @@ class Worker:
             with self._hold(lease) as conn:
                 ledger.mark_sending(conn, run_id)
         try:
-            provider_ref = self._look_up(lease, refund) if maybe_sent else None
+            provider_ref = self._look_up(lease, refund, provider) if maybe_sent else None
             if provider_ref is None:
-                # "Not found" may only mean "not yet". Sending again is safe because
-                # the key is the same. Without keys, this would have to escalate.
-                provider_ref = self._send(lease, refund)
+                # "Not found" may only mean "not yet".
+                if maybe_sent and not provider.can_repeat:
+                    raise PaymentUnknown("It isn't there yet, and asking again could pay twice")
+                provider_ref = self._send(lease, refund, provider)
         except PaymentUnknown as error:
             with self._hold(lease) as conn:
                 failed = ledger.failed_tries(conn, run_id)
@@ -216,16 +219,16 @@ class Worker:
         self._reach(lease, "after_save")
         return True
 
-    def _look_up(self, lease: Lease, refund: dict) -> str | None:
+    def _look_up(self, lease: Lease, refund: dict, provider: PaymentProvider) -> str | None:
         with self._hold(lease, self.config.provider_timeout) as conn:
             ledger.event(conn, refund["run_id"], "payment_lookup")
-        return self.provider.find(refund)
+        return provider.find(refund)
 
-    def _send(self, lease: Lease, refund: dict) -> str:
+    def _send(self, lease: Lease, refund: dict, provider: PaymentProvider) -> str:
         with self._hold(lease, self.config.provider_timeout) as conn:
             ledger.event(conn, refund["run_id"], "payment_request")
         self._reach(lease, "before_payment")
-        return self.provider.pay(refund, lambda: self._reach(lease, "during_payment"))
+        return provider.pay(refund, lambda: self._reach(lease, "during_payment"))
 
 
 def run_forever(worker: Worker, before_claim: Callable[[], None] = lambda: None) -> None:

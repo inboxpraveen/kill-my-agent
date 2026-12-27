@@ -7,11 +7,11 @@ from chaos.child import main
 
 
 class CarelessWorker(Worker):
-    def _look_up(self, lease, refund):
+    def _look_up(self, lease, refund, provider):
         return None  # assume it was never paid
 
-    def _send(self, lease, refund):
-        return super()._send(lease, {**refund, "idempotency_key": secrets.token_hex(8)})
+    def _send(self, lease, refund, provider):
+        return super()._send(lease, {**refund, "idempotency_key": secrets.token_hex(8)}, provider)
 
 
 if __name__ == "__main__":
