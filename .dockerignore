@@ -1,8 +1,13 @@
-.git
-.venv
-.env
+# Only what the programs need. Everything else stays out, whatever happens to lie around.
+*
+!agent
+!api
+!arena
+!chaos
+!db
+!engine
+!provider
+!referee
+!pyproject.toml
+!uv.lock
 **/__pycache__
-.pytest_cache
-tests
-docs
-backups
