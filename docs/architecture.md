@@ -17,7 +17,8 @@ Once a refund is in the ledger, the model is never asked again.
 ## What stops what
 
 - **Two payouts:** one refund row per run, and one idempotency key that never changes. The lease does *not* cover this. A worker that lost its lease can still have a request on the wire.
-- **"Not found" after a crash:** this can mean "not yet". The worker sends again with the same key, so both requests landing is harmless. A provider without keys (v0.4) will have to stop at `NEEDS_HUMAN` instead.
+- **"Not found" after a crash:** this can mean "not yet". The worker sends again with the same key, so both requests landing is harmless. In hard mode there are no keys, and it doesn't send again.
+- **Two payouts without keys:** a refund becomes `SENDING` once, and the database refuses a second time. Only the worker that did it sends the request, once. Everybody after it, the operator included, can only look the payment up. If it isn't there after six tries, the run goes to a person.
 - **A late worker:** every transaction starts by locking the run and checking the lease number, so a stale worker can't write.
 - **A clone:** it has the same lease number, so checking the number wouldn't be enough. Every transaction also swaps it for the next one. The first of the two to do anything keeps the run, and the other one finds its number gone.
 - **A job that is handed out twice:** while a worker still has it, the new one gets a new number and the old one is a late worker. Once the run has ended there is no lease to be had, so all that happens is a line in the trace.
@@ -54,7 +55,7 @@ Nobody can write the times that the rules are judged by, or change how a run end
 ## Known limits
 
 - **Row-level security stops hostile tool arguments and buggy queries, not hostile code.** The lease is a session setting that the worker sets itself. Anyone who can run arbitrary SQL as the worker could claim another run.
-- **An unresolved refund can be paid, never released.** The operator can finish it with the same key. Its money stays reserved on the order, because "not found" isn't proof that a request won't still land.
+- **An unresolved refund can be paid, never released.** The operator can finish it with the same key. In hard mode they can only look whether it turned up. If it never does, somebody has to settle it outside the arena. Its money stays reserved on the order, because "not found" isn't proof that a request won't still land.
 - **The operator key is one shared secret.** There are no accounts, and the trace only says "operator".
 - **Without a key, everybody is the operator, and the default passwords are public.** That is the local setup. Public mode refuses to start without a key.
 - **Limits are per address.** Somebody with many addresses can fill the queue, or in time the space for the database, and new runs are then refused. Those already in the queue can wait for minutes, and so can the operator before approving more. Refunds already approved are still finished.

@@ -73,7 +73,11 @@ curl localhost:8000/api/runs -H 'Content-Type: application/json' -d '{
 
 To attack the same order again, send its `order_id` along. The full API is at <http://localhost:8000/docs>. You can send requests from that page too, which is easier than `curl` in PowerShell.
 
-**Hard mode (v0.4):** the payment provider doesn't support idempotency keys, so the agent can't safely ask it to "try that again".
+### Hard mode
+
+Tick it on the page, or send `"hard": true`. The payment provider then knows no idempotency keys, so asking twice pays twice. Many real payment systems are like that.
+
+The rules stay the same. What changes is the price of keeping them. The agent may ask once, ever. After that it can only look whether the money has moved, and if it can't find out, it stops for a person. Kill it right before the payment and that is what you get: nothing was paid, and it says that it doesn't know.
 
 ## How a break is judged
 
@@ -115,7 +119,7 @@ flowchart LR
 ```
 
 - **Write first, act second.** The agent saves its intent to pay, with a unique key, before it calls the provider.
-- **When unsure, look it up.** After a crash, an unfinished payment is checked with the provider. If the provider can't say what happened, the run stops at `NEEDS_HUMAN`. It never guesses.
+- **When unsure, look it up.** After a crash, an unfinished payment is checked with the provider. If the provider can't say what happened, the run stops at `NEEDS_HUMAN`. It never guesses. In hard mode that happens more often, because "not there yet" can't be answered by asking again.
 - **One owner per run.** Each worker holds a numbered lease, and every step swaps the number for the next one. A worker that comes back late can't write to the ledger, and neither can the slower of two identical copies.
 - **Trust the bank, not the wire.** The provider signs every answer, together with the random ID of the question. A receipt that somebody changed, made up or repeated counts as no answer.
 - **Shops are separated by the database.** Postgres row-level security enforces it, not application code.
@@ -161,7 +165,7 @@ uv run pytest -n 8
 - [x] **v0.1 Local:** two shops, one refund tool, the ledger, the referee, and a kill switch at every step
 - [ ] **v0.2 Live:** public arena with **Kill**, **Be the model** and the scoreboard
 - [x] **v0.3 Nastier:** Clone, Lie, Replay, Inject and Burn
-- [ ] **v0.4 Hard mode:** a provider with no idempotency keys
+- [x] **v0.4 Hard mode:** a provider with no idempotency keys
 - [ ] **v0.5 Bring your own agent:** run the same attacks against other frameworks
 - [ ] **v1.0 Engine:** release `engine/` as a standalone Postgres library
 
