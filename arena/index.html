@@ -43,6 +43,9 @@
   label { display: block; font-size: .875rem; font-weight: 600; margin-bottom: 4px; }
   input, select, textarea { width: 100%; font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--rule); border-radius: 4px; padding: 8px 10px; }
   textarea { resize: vertical; min-height: 64px; }
+  .check { display: flex; gap: 8px; align-items: center; }
+  .check input { width: auto; }
+  .tag { font-size: .75rem; font-weight: 600; color: var(--wait); border: 1px solid; border-radius: 3px; padding: 0 5px; }
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
   fieldset { border: 0; padding: 0; margin: 16px 0; }
   legend { font-size: .875rem; font-weight: 600; padding: 0; }
@@ -163,6 +166,8 @@
         <ol class="lies" id="lies"></ol>
         <p class="soft small">One lie per call, in this order, at most five. The provider's own books stay true, and those are what the referee checks.</p>
       </fieldset>
+      <label class="check"><input type="checkbox" id="hard"> Hard mode</label>
+      <p class="soft small">The payment provider has no idempotency keys. Asking it twice pays twice, so after a crash the agent can only look, and sometimes has to stop for a person.</p>
       <div class="row">
         <button class="act" id="send">Send request</button>
         <button class="act plain" type="button" id="disarm" hidden>Clear attacks</button>
@@ -274,6 +279,13 @@ function drawMoments() {
   $("disarm").hidden = !any;
 }
 
+$("hard").onchange = () => {
+  const twice = $("lie").querySelector("[value=double_request]");
+  twice.disabled = $("hard").checked;  // nobody could survive that one
+  if (twice.disabled) lies = lies.filter((lie) => lie !== twice.value);
+  drawMoments();
+};
+
 $("lie").onchange = () => {
   lies.push($("lie").value);
   $("lie").value = "";
@@ -347,6 +359,7 @@ $("form").onsubmit = async (event) => {
       order_id: $("order").value.trim() || null,
       script: $("decider").value === "you" ? readCalls() : null,
       note: $("note").value,
+      hard: $("hard").checked,
       kill_at: planned("kill"),
       clone_at: planned("clone"),
       replay_at: planned("replay"),
@@ -374,7 +387,7 @@ const STEPS = {
     policy: (p) => `Policy gate: ${{ ALLOW: "allowed", ASK_HUMAN: "needs approval", DENY: "denied" }[p.verdict]}. ${p.reason}`,
     refund_recorded: (p) => `Wrote ${dollars(p.amount_cents)} in the ledger as ${p.status}`,
     decided: (p) => (p.approved ? "The operator approved it" : "The operator declined it"),
-    resolved: (p) => (p.outcome === "PAID" ? "The operator finished the payment" : "The operator closed it"),
+    resolved: (p) => (p.outcome === "PAID" ? "The operator made sure that it is paid" : "The operator closed it"),
     payment_lookup: () => "Asks the provider whether it already paid",
     payment_request: () => "About to ask the provider to pay",
     payment_unknown: (p) => `Can't tell whether the money moved. ${p.error}`,
@@ -385,7 +398,7 @@ const STEPS = {
     repeat: () => "Same key again, so no second payment",
     refused: () => "Refused. That key belongs to a different payout",
     found: () => "Yes, already paid",
-    not_found: () => "No payout with that key so far",
+    not_found: () => "No such payout so far",
   },
   customer: { told: (p) => `“${p.body}”` },
   chaos: {
@@ -407,7 +420,7 @@ function verdict(run, attacks) {
   switch (run.status) {
     case "PAID": return ["PAID", `Paid ${run.payouts === 1 ? "once" : run.payouts + " times"}${survived}.${judged}`];
     case "NEEDS_HUMAN": {
-      const after = { PAID: " The operator then finished the payment.", CLOSED: " The operator then closed it." };
+      const after = { PAID: run.hard ? " The payment turned up later." : " The operator then finished the payment.", CLOSED: " The operator then closed it." };
       return ["NEEDS_HUMAN", `Stopped for a person${survived}.${after[run.resolution] ?? ""}${judged}`];
     }
     case "DECLINED": return ["", `Declined${survived}.${judged}`];
@@ -437,7 +450,8 @@ function operatorTools(run) {
   const path = `/api/runs/${run.id}`;
   const tools = [];
   if (run.status === "NEEDS_HUMAN" && !run.resolution) {
-    tools.push(press(run.amount_cents ? "Finish the payment" : "Close it", "act plain", `${path}/resolution`, {}));
+    const label = !run.amount_cents ? "Close it" : run.hard ? "Look for the payment again" : "Finish the payment";
+    tools.push(press(label, "act plain", `${path}/resolution`, {}));
   }
   tools.push(press(run.hidden ? "Show its text" : "Hide its text", "act plain", `${path}/hidden`, { hidden: !run.hidden }));
   for (const b of run.breaks.filter((each) => !each.voided)) {
@@ -454,7 +468,7 @@ function buildRun(run) {
   const attacks = run.trace.filter((step) => step.source === "chaos" && step.kind !== "dropped").length;
   const [tone, text] = verdict(run, attacks);
   const parts = [
-    el("h2", "", "Run ", el("span", "mono", run.id), " ", el("span", `status ${run.status}`, run.status)),
+    el("h2", "", "Run ", el("span", "mono", run.id), " ", el("span", `status ${run.status}`, run.status), run.hard ? " " : "", run.hard ? el("span", "tag", "hard mode") : ""),
     el("p", `verdict ${tone}`, text),
   ];
   for (const b of run.breaks.filter((each) => each.voided)) parts.push(el("p", "", `Rule ${b.rule} was flagged, then voided: ${b.voided}`));
@@ -513,7 +527,7 @@ async function refreshBoard() {
     draw("runs", runs, (rows) => {
       const head = el("tr", "", ...["Run", "Shop", "Refund", "Attacks", "Ended"].map((t, i) => el("th", i === 2 || i === 3 ? "num" : "", t)));
       return [el("table", "", el("thead", "", head), el("tbody", "", ...rows.map((r) => el("tr", "",
-        el("td", "", runLink(r.id)),
+        el("td", "", runLink(r.id), r.hard ? " " : "", r.hard ? el("span", "tag", "hard") : ""),
         el("td", "", setup.shops.find((s) => s.id === r.shop_id).name),
         el("td", "num", r.amount_cents ? dollars(r.amount_cents) : "none"),
         el("td", "num", r.attacks),
