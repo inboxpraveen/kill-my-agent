@@ -1,15 +1,36 @@
 """What your application calls: add a job, look at it, and decide for it.
 
-All of these run on your own connection. Inside a transaction of yours, they are part of it.
+All of these run on your own connection, like any other statement. Inside a transaction of yours they are part of
+it, and without autocommit nothing is saved until you commit.
 """
 
+import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import psycopg
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 JSON = Any
+
+
+@contextmanager
+def together(conn: psycopg.Connection, first: str = "SELECT 1") -> Iterator[None]:
+    """All or nothing. By itself it only commits on a connection in autocommit.
+
+    `first` is run first if this starts a new transaction.
+    """
+    new = conn.info.transaction_status == TransactionStatus.IDLE
+    if new and not conn.autocommit:
+        conn.execute(first)  # this opens your transaction. Otherwise the next line would open one, and commit it
+        new = False
+    with conn.transaction():
+        if new:
+            conn.execute(first)
+        yield
 
 
 def add(
@@ -22,9 +43,10 @@ def add(
 
     `time_limit` is in seconds. A job that has used up three quarters of it and has no worker goes to a
     person. `budget` is what `Job.spend` may take, in tokens or whatever you count. `max_attempts` is how
-    often its worker may crash.
+    often a worker may start on it and crash, fail or be too slow.
     """
-    with conn.transaction(), conn.cursor(row_factory=dict_row) as cursor:
+    data = as_json(data)
+    with together(conn), conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
             """
             INSERT INTO actonce.jobs (id, queue, data, time_limit, deadline, budget, max_attempts)
@@ -63,11 +85,18 @@ def history(conn: psycopg.Connection, job_id: str) -> list[dict]:
 
 
 def waiting_for_people(conn: psycopg.Connection, queue: str = "default") -> list[dict]:
-    """Jobs that wait for an approval, or that nobody but a person can finish. Oldest first."""
+    """Jobs that wait for an approval, or that nobody but a person can finish. Oldest first.
+
+    `actions` holds what is to be approved, or what may or may not have happened.
+    """
     with conn.cursor(row_factory=dict_row) as cursor:
         return cursor.execute(
             """
-            SELECT id, status, reason, data, created_at FROM actonce.jobs
+            SELECT id, status, reason, data, created_at, (
+              SELECT coalesce(jsonb_agg(jsonb_build_object(
+                'name', name, 'status', a.status, 'key', key, 'request', request) ORDER BY name), '[]')
+              FROM actonce.actions a WHERE job_id = j.id AND a.status IN ('WAITING', 'SENDING')) AS actions
+            FROM actonce.jobs j
             WHERE queue = %s AND status IN ('WAITING', 'NEEDS_HUMAN') ORDER BY created_at
             """,
             (queue,),
@@ -77,7 +106,8 @@ def waiting_for_people(conn: psycopg.Connection, queue: str = "default") -> list
 def approve(conn: psycopg.Connection, job_id: str, action: str, *, by: str) -> bool:
     """Let an action go ahead that waits for approval. Returns False if it doesn't.
 
-    What it does can't change any more, so this is exactly what the person saw. The time limit starts again.
+    What it does can't change any more, so this is exactly what `waiting_for_people` shows. The time limit
+    starts again.
     """
     return _decide(conn, job_id, action, by, "READY", None)
 
@@ -88,7 +118,7 @@ def decline(conn: psycopg.Connection, job_id: str, action: str, *, by: str, reas
 
 
 def _decide(conn: psycopg.Connection, job_id: str, action: str, by: str, status: str, reason: str | None) -> bool:
-    with conn.transaction():
+    with together(conn):
         if not _continue(conn, job_id, "WAITING"):
             return False
         decided = conn.execute(
@@ -103,40 +133,62 @@ def _decide(conn: psycopg.Connection, job_id: str, action: str, by: str, status:
         return True
 
 
-def retry(conn: psycopg.Connection, job_id: str, *, by: str) -> bool:
+def retry(conn: psycopg.Connection, job_id: str, *, by: str, budget: int | None = None) -> bool:
     """Give a job that needs a person another chance. Returns False if it doesn't need one.
 
-    This is always safe. An action that may have happened, and can't be repeated, is only looked up again.
+    It does nothing twice. An action that may have happened is looked up again, and only repeated while
+    `can_repeat_for` allows it. `budget` is a new budget for the whole job, including what is spent already.
     """
-    with conn.transaction():
+    with together(conn):
         if not _continue(conn, job_id, "NEEDS_HUMAN"):
             return False
+        if budget is not None:
+            conn.execute("UPDATE actonce.jobs SET budget = %s WHERE id = %s", (budget, job_id))
         conn.execute("UPDATE actonce.actions SET tries = 0 WHERE job_id = %s AND status = 'SENDING'", (job_id,))
         note(conn, job_id, "retried", by=by)
         return True
 
 
-def settle(conn: psycopg.Connection, job_id: str, action: str, receipt: JSON | None, *, by: str) -> bool:
+def settle(
+    conn: psycopg.Connection, job_id: str, action: str, *, happened: bool, receipt: JSON | None = None, by: str
+) -> bool:
     """Say what became of an action when only a person could find out. Returns False if nobody needs to.
 
-    With a receipt it happened, and the job goes on from there. With None it didn't, and never will: then
-    `Job.once` raises `Refused`. It is never sent again. If it should be, add a new job.
+    If it happened, the job goes on with the receipt you give. If it didn't, `Job.once` raises `Refused`. It is
+    never sent again. If it should be, add a new job, but first make sure that the old request can't arrive late.
     """
-    with conn.transaction():
+    if happened == (receipt is None):
+        raise ValueError("What happened needs a receipt, and what didn't can't have one")
+    status, reason = ("DONE", None) if happened else ("REFUSED", "A person says that it didn't happen")
+    with together(conn):
         if not _continue(conn, job_id, "NEEDS_HUMAN"):
             return False
         settled = conn.execute(
             """
             UPDATE actonce.actions SET status = %s, receipt = %s, reason = %s
-            WHERE job_id = %s AND name = %s AND (status = 'SENDING' OR (status = 'READY' AND %s))
+            WHERE job_id = %s AND name = %s AND (status = 'SENDING' OR (status = 'READY' AND NOT %s))
             """,
-            ("REFUSED", None, "A person says that it didn't happen", job_id, action, True) if receipt is None
-            else ("DONE", Jsonb(receipt), None, job_id, action, False),
+            (status, Jsonb(as_json(receipt)) if happened else None, reason, job_id, action, happened),
         )
         if not settled.rowcount:
             raise ValueError(f"Nothing is open about {action} of job {job_id}")
-        note(conn, job_id, "settled", action=action, happened=receipt is not None, by=by)
+        note(conn, job_id, "settled", action=action, happened=happened, by=by)
         return True
+
+
+def close(conn: psycopg.Connection, job_id: str, *, by: str, reason: str = "Closed by a person") -> bool:
+    """End a job that waits for a person, for good. Its handler doesn't run again. Returns False if it doesn't wait."""
+    with together(conn):
+        closed = conn.execute(
+            """
+            UPDATE actonce.jobs SET status = 'CLOSED', reason = %s, finished_at = clock_timestamp()
+            WHERE id = %s AND status IN ('WAITING', 'NEEDS_HUMAN')
+            """,
+            (reason, job_id),
+        )
+        if closed.rowcount:
+            note(conn, job_id, "closed", by=by, reason=reason)
+        return bool(closed.rowcount)
 
 
 def _continue(conn: psycopg.Connection, job_id: str, status: str) -> bool:
@@ -154,5 +206,22 @@ def _continue(conn: psycopg.Connection, job_id: str, status: str) -> bool:
 
 def note(conn: psycopg.Connection, job_id: str, kind: str, **detail: JSON) -> None:
     conn.execute(
-        "INSERT INTO actonce.events (job_id, kind, detail) VALUES (%s, %s, %s)", (job_id, kind, Jsonb(detail))
+        "INSERT INTO actonce.events (job_id, kind, detail) VALUES (%s, %s, %s)", (job_id, kind, Jsonb(storable(detail)))
     )
+
+
+def as_json(value: JSON, default: Callable | None = None) -> JSON:
+    """The value as it will come back from the database, so that the first run sees the same as the next."""
+    return storable(json.loads(json.dumps(value, allow_nan=False, default=default)))
+
+
+def storable(value: JSON) -> JSON:
+    """Postgres can't store the character NUL or half of a surrogate pair, and a model may well produce them."""
+    if isinstance(value, str):
+        value = value.replace("\0", "\N{REPLACEMENT CHARACTER}")
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, dict):
+        return {storable(key): storable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [storable(item) for item in value]
+    return value
