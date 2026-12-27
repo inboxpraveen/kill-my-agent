@@ -16,6 +16,7 @@ URL = os.environ.get("KMA_URL", "http://127.0.0.1:8000")
 GIVE_UP_AFTER = 150  # a bit more than the time limit in rule 3
 DONE = ("PAID", "DECLINED", "NEEDS_HUMAN")
 AT_ONCE = 12  # like a busy day, but not like a flood
+CLONES_AT_ONCE = 2  # there are three places, and a clone can outlive its run for a moment
 
 # In both modes, except for the one lie that hard mode can't have.
 ATTACKS = {
@@ -61,13 +62,17 @@ def report(name: str, run: dict) -> bool:
 
 def main() -> int:
     print(f"{'ATTACK':<30}{'HITS':<7}{'ENDED':<13}{'PAID OUT':<10}{'BREAKS':<8}RUN")
-    waiting = plans()
+    attacks = dict(plans())
+    waiting = list(attacks)
     running = {}
     survived = True
     while waiting or running:
-        while waiting and len(running) < AT_ONCE:
-            name, attack = waiting.pop(0)
-            run_id = call("/api/runs", {"shop": "sunny", "message": "It never arrived.", **attack})["run_id"]
+        for name in list(waiting):
+            clones = sum("clone_at" in attacks[other] for other in running)
+            if len(running) == AT_ONCE or ("clone_at" in attacks[name] and clones == CLONES_AT_ONCE):
+                continue
+            waiting.remove(name)
+            run_id = call("/api/runs", {"shop": "sunny", "message": "It never arrived.", **attacks[name]})["run_id"]
             running[name] = run_id, time.monotonic() + GIVE_UP_AFTER
         for name, (run_id, deadline) in list(running.items()):
             run = call(f"/api/runs/{run_id}")
