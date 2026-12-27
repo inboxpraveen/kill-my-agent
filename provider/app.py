@@ -3,6 +3,8 @@
 It is gullible on purpose. It pays whatever it is asked, even past the order's total,
 so if the agent gets something wrong the money really moves and the referee sees it.
 It offers two things. The same idempotency key never pays twice, and every answer is signed.
+
+Under /keyless it is a provider that has never heard of idempotency keys. Every request pays.
 """
 
 import hmac
@@ -50,7 +52,7 @@ def find(conn, key: str) -> dict | None:
     ).fetchone()
 
 
-def log_call(conn, key: str, reference: str | None, outcome: str) -> None:
+def log_call(conn, key: str | None, reference: str | None, outcome: str) -> None:
     conn.execute(
         "INSERT INTO provider.calls (idempotency_key, reference, outcome) VALUES (%s, %s, %s)",
         (key, reference, outcome),
@@ -87,6 +89,31 @@ def look_up(idempotency_key: str):
         payout = find(conn, idempotency_key)
         log_call(conn, idempotency_key, payout and payout["reference"], "found" if payout else "not_found")
     return {"payout": payout}
+
+
+@app.post("/keyless/payouts")
+def pay_again(request: PayoutRequest):
+    time.sleep(DELAY_BEFORE_PAYING)
+    with connect() as conn:
+        payout = conn.execute(
+            "INSERT INTO provider.payouts (reference, order_id, amount_cents) VALUES (%s, %s, %s) RETURNING *",
+            (request.reference, request.order_id, request.amount_cents),
+        ).fetchone()
+        log_call(conn, None, request.reference, "paid")
+    time.sleep(DELAY_AFTER_PAYING)
+    return {"payout": payout}
+
+
+@app.get("/keyless/payouts")
+def look_up_all(reference: str):
+    """Return every payout with this reference. None only means "not yet"."""
+    with connect() as conn:
+        payouts = conn.execute(
+            "SELECT * FROM provider.payouts WHERE reference = %s AND idempotency_key IS NULL ORDER BY created_at",
+            (reference,),
+        ).fetchall()
+        log_call(conn, None, reference, "found" if payouts else "not_found")
+    return {"payouts": payouts}
 
 
 @app.get("/health")
