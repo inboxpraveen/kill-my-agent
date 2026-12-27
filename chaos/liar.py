@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -52,39 +53,59 @@ class Liar:
 
     def start(self) -> str:
         """Listen on a free port of this machine, and return the address."""
-        server = ThreadingHTTPServer(("127.0.0.1", 0), type("Handler", (Handler,), {"liar": self}))
+        server = Server(("127.0.0.1", 0), type("Handler", (Handler,), {"liar": self}))
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        self._server = server
         return f"http://127.0.0.1:{server.server_port}"
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.socket.close()  # not server_close(), which waits for answers that are still dripping
 
     def answer(self, method: str, target: str, headers: dict, body: bytes | None) -> tuple[Answer | None, bool]:
         """Return the answer, or None to hang up without one, and whether to be slow about it."""
         run_id = re.search(r"run_\w+", target + (body or b"").decode(errors="replace"))
         run_id = run_id[0] if run_id else ""
+        return self._tell(self._next_lie(run_id), run_id, method, target, headers, body)
+
+    def _forward(self, method: str, target: str, headers: dict, body: bytes | None) -> Answer | None:
+        try:
+            status, answered, text = http.exchange(
+                method, self._provider_url + target, PROVIDER_SECONDS, body=body, headers=headers
+            )
+        except http.NoAnswer:
+            return None
+        return status, answered.get("Signature", ""), text
+
+    def answered(self) -> None:
+        """Called once an answer is out, in the same thread as answer()."""
+
+    def _later(self, forward: Callable[[], object]) -> threading.Timer:
+        timer = threading.Timer(LATE_SECONDS, forward)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def _tell(
+        self, lie: str | None, run_id: str, method: str, target: str, headers: dict, body: bytes | None
+    ) -> tuple[Answer | None, bool]:
         if body:
-            self._asked[run_id] = json.loads(body)
+            # Without a key it is a provider that has none, and its receipts say so.
+            self._asked[run_id] = {"idempotency_key": headers.get("Idempotency-Key"), **json.loads(body)}
             while len(self._asked) > 1000:
                 self._asked.popitem(last=False)
 
         def forward() -> Answer | None:
-            try:
-                status, answered, text = http.exchange(
-                    method, self._provider_url + target, PROVIDER_SECONDS, body=body, headers=headers
-                )
-            except http.NoAnswer:
-                return None
-            return status, answered.get("Signature", ""), text
+            return self._forward(method, target, headers, body)
 
-        lie = self._next_lie(run_id)
         if lie == "lost_request":
             return None, False
         if lie == "late_request":
-            timer = threading.Timer(LATE_SECONDS, forward)
-            timer.daemon = True
-            timer.start()
+            self._later(forward)
             return None, False
         if lie == "forged_receipt":
-            receipt = self._receipt(run_id, headers, keyless=target.startswith("/keyless"))
+            receipt = {"id": f"po_{secrets.token_hex(16)}", **self._asked.get(run_id, {})}
             return forged(200, {"payout": receipt, "payouts": [receipt]}), False
         if lie == TWICE:
             forward()
@@ -102,10 +123,6 @@ class Liar:
         self._old_answer = answer
         return answer, lie == SLOW
 
-    def _receipt(self, run_id: str, headers: dict, keyless: bool) -> dict:
-        key = None if keyless else headers.get("Idempotency-Key", f"refund:{run_id}")
-        return {"id": f"po_{secrets.token_hex(16)}", "idempotency_key": key, **self._asked.get(run_id, {})}
-
 
 def forged(status: int, content: dict) -> Answer:
     """Looks real, but whoever is in the middle doesn't have the provider's secret."""
@@ -120,6 +137,12 @@ def inflated(answer: Answer) -> Answer:
             if payout:
                 payout["amount_cents"] *= 10
     return status, signature, json.dumps(content).encode()
+
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, *_) -> None:
+        if not isinstance(sys.exception(), OSError):  # the worker hung up, or was killed
+            log.exception("Couldn't answer a call")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -143,13 +166,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(text)))
         self.send_header("Signature", signature)
         self.end_headers()
-        try:
-            for part in ([text[i : i + 1] for i in range(len(text))] if slow else [text]):
-                self.wfile.write(part)
-                if slow:
-                    time.sleep(DRIP_SECONDS)
-        except OSError:
-            pass  # the worker hung up, or was killed
+        for part in [text[i : i + 1] for i in range(len(text))] if slow else [text]:
+            self.wfile.write(part)
+            if slow:
+                time.sleep(DRIP_SECONDS)
+        self.liar.answered()
 
     do_POST = do_GET
 

@@ -19,6 +19,20 @@ jobs:
       - run: docker compose up -d --wait db
       - run: uv run pytest -n 4
 
+  own-agent:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run --no-project --python 3.12 python -m attack --forgeries python examples/careful.py
+      - run: uv run --no-project --python 3.12 python -m attack --forgeries --hard python examples/careful.py
+      # Two processes, one inside the other, so this also shows that a kill reaches both.
+      - run: uv run --no-project --python 3.12 python -m attack uv run examples/langgraph_agent.py --key job
+
   gauntlet:
     runs-on: ubuntu-latest
     timeout-minutes: 15
