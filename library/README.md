@@ -129,7 +129,7 @@ All of these use your connection, and so does `add`. They behave like any other 
 
 It comes from [kill-my-agent](https://github.com/inboxpraveen/kill-my-agent), a refund agent that the public is invited to crash. The arena runs on its own code, not on this library. Both have the same design, and every postmortem from there that applies has a test here.
 
-[`examples/refund_agent.py`](examples/refund_agent.py) goes through the same attacks: kills around the payment, clones, late, lost and doubled requests, with a provider that knows idempotency keys and one that doesn't. To see for yourself, from the root of the repo:
+[`examples/refund_agent.py`](https://github.com/inboxpraveen/kill-my-agent/blob/main/library/examples/refund_agent.py) goes through the same attacks: kills around the payment, clones, late, lost and doubled requests, with a provider that knows idempotency keys and one that doesn't. To see for yourself, from the root of the repo:
 
 ```bash
 docker compose up -d db
@@ -139,7 +139,7 @@ python -m attack python library/examples/refund_agent.py
 python -m attack --hard python library/examples/refund_agent.py
 ```
 
-CI runs all of that with Postgres 15, 17 and 18, and Python 3.11 to 3.14.
+CI runs all of that with Postgres 15, 17 and 18, and Python 3.11, 3.13 and 3.14.
 
 ## License
 
