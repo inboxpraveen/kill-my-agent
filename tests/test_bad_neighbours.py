@@ -1,5 +1,6 @@
 """A payment provider that lies, and a model endpoint that misbehaves."""
 
+import hmac
 import json
 import socket
 import threading
@@ -17,8 +18,8 @@ from tests.conftest import broken_rules, drain, of, running_supervisor, submit, 
 
 
 @contextmanager
-def fake_server(answer):
-    """Serve whatever `answer(method, body)` returns, as (status, text)."""
+def fake_server(answer, secret="test"):
+    """Serve whatever `answer(method, body)` returns, as (status, text), signed like the provider does it."""
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self):
@@ -26,6 +27,8 @@ def fake_server(answer):
             status, text = answer(self.command, json.loads(body or "null"))
             self.send_response(status)
             self.send_header("Content-Length", str(len(text.encode())))
+            signed = f"{self.headers.get('Request-Id')}\n{status}\n{text}".encode()
+            self.send_header("Signature", hmac.new(secret.encode(), signed, "sha256").hexdigest())
             self.end_headers()
             self.wfile.write(text.encode())
 
@@ -151,6 +154,19 @@ def test_a_matching_receipt_with_a_broken_id_is_not_paid(provider, payout_id):
 
     with fake_server(answer) as url:
         assert run_with(provider_url=url)["status"] == "NEEDS_HUMAN"
+
+
+def receipt(method, body):
+    """Says yes to everything, and moves no money."""
+    if body is None:
+        return 200, '{"payout": null}'
+    return 200, json.dumps({"payout": {**body, "idempotency_key": f"refund:{body['reference']}", "id": "po_1"}})
+
+
+@pytest.mark.parametrize("secret, status", [("test", "PAID"), ("another", "NEEDS_HUMAN")])
+def test_a_perfect_receipt_counts_only_if_the_provider_signed_it(provider, secret, status):
+    with fake_server(receipt, secret) as url:
+        assert run_with(provider_url=url)["status"] == status
 
 
 def test_a_provider_that_is_down_ends_with_a_person(provider):

@@ -1,6 +1,12 @@
-"""Client for the payment provider. Anything short of a clear answer is `PaymentUnknown`."""
+"""Client for the payment provider. Anything short of a clear answer is `PaymentUnknown`.
 
+The provider signs its answers, together with the random ID of the request. So nobody in between can
+change one, make one up, or repeat an old one.
+"""
+
+import hmac
 import json
+import secrets
 from collections.abc import Callable
 from urllib.parse import urlencode
 
@@ -17,8 +23,9 @@ class PaymentRefused(Exception):
 
 
 class PaymentProvider:
-    def __init__(self, url: str, timeout: float):
+    def __init__(self, url: str, secret: str, timeout: float):
         self._url = url.rstrip("/") + "/payouts"
+        self._secret = secret.encode()
         self._timeout = timeout
 
     def pay(self, refund: dict, on_sent: Callable[[], None]) -> str:
@@ -50,16 +57,24 @@ class PaymentProvider:
             return None
         return self._reference(answer, refund)
 
-    def _call(self, method: str, url: str, **options):
+    def _call(self, method: str, url: str, headers: dict | None = None, **options):
+        request_id = secrets.token_hex(16)
+        headers = {**(headers or {}), "Request-Id": request_id}
         try:
-            status, answer = http.call(method, url, self._timeout, **options)
+            status, answered, body = http.exchange(method, url, self._timeout, headers=headers, **options)
         except http.NoAnswer as error:
             raise PaymentUnknown(f"No answer ({error})") from error
+        if not self._is_genuine(answered.get("Signature", ""), request_id, status, body):
+            raise PaymentUnknown("The answer isn't signed by the provider")
         if 400 <= status < 500 and status not in (408, 425, 429):
             raise PaymentRefused(f"HTTP {status}")
         if status != 200:
             raise PaymentUnknown(f"HTTP {status}")
-        return answer
+        return http.parse(body)
+
+    def _is_genuine(self, signature: str, request_id: str, status: int, body: bytes) -> bool:
+        expected = hmac.new(self._secret, f"{request_id}\n{status}\n".encode() + body, "sha256").hexdigest()
+        return hmac.compare_digest(signature.encode(), expected.encode())
 
     @staticmethod
     def _reference(answer, refund: dict) -> str:

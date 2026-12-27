@@ -21,13 +21,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
-from pydantic import AfterValidator, BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 from agent.checkpoints import CHECKPOINTS
 from agent.config import Config
 from agent.model import MAX_ARGUMENTS, storable
 from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
 from api.visitors import PUBLIC, RateLimit, is_operator, operator_only, sent_by_another_page
+from chaos.liar import LIES, SLOW
 from engine import ledger
 
 DSN = os.environ["KMA_API_DSN"]
@@ -112,13 +113,22 @@ class ToolCall(BaseModel):
         return value
 
 
+Moment = Literal[tuple(CHECKPOINTS)]
+
+
 class NewRun(BaseModel):
     shop: Literal["sunny", "moon"]
     message: Text = Field(min_length=1, max_length=2000)
     paid_cents: int = Field(3000, ge=1, le=1_000_000, description="Price of the new order")
+    note: Text = Field("", max_length=500, description="A note on the new order. The model gets to read it")
     order_id: Text | None = Field(None, max_length=40, description="Reuse an order instead")
-    kill_at: list[Literal[tuple(CHECKPOINTS)]] = Field(
+    kill_at: list[Moment] = Field(
         [], max_length=20, description="Repeat a checkpoint to kill there more than once"
+    )
+    clone_at: list[Moment] = Field([], max_length=3, description="Start an exact copy of the worker here")
+    replay_at: list[Moment] = Field([], max_length=5, description="Hand the job to another worker as well")
+    lies: list[Literal[tuple(LIES)]] = Field(
+        [], max_length=5, description="How the provider's answers go wrong, one per call, in this order"
     )
     script: list[ToolCall] | None = Field(
         None, max_length=20, description="Be the model: tool calls to use instead of asking one"
@@ -130,6 +140,19 @@ class NewRun(BaseModel):
         if value and sum(len(call.name) + len(json.dumps(call.arguments)) for call in value) > MAX_SCRIPT:
             raise ValueError("too long to be played to the end")
         return value
+
+    @field_validator("lies")
+    @classmethod
+    def leaves_time_for_others(cls, value):
+        if value.count(SLOW) > 1:  # it holds a worker for five seconds each time
+            raise ValueError("the slow answer works once per run")
+        return value
+
+    @model_validator(mode="after")
+    def has_a_place_for_the_note(self):
+        if self.note and self.order_id is not None:
+            raise ValueError("only a new order can have a note")
+        return self
 
 
 class Decision(BaseModel):
@@ -189,7 +212,9 @@ def page():
 def setup(request: Request):
     with connect() as conn:
         shops = conn.execute("SELECT id, name, approval_limit_cents FROM core.shops ORDER BY id DESC")
-        return {"shops": shops.fetchall(), "checkpoints": CHECKPOINTS, "operator": is_operator(request)}
+        return {
+            "shops": shops.fetchall(), "checkpoints": CHECKPOINTS, "lies": LIES, "operator": is_operator(request)
+        }
 
 
 @app.post("/api/runs", status_code=201)
@@ -207,8 +232,8 @@ def create_run(new: NewRun):
             order_id = f"{new.shop[:3].upper()}-{secrets.token_hex(5).upper()}"
             item = {"sunny": "Striped socks", "moon": "Crater mug"}[new.shop]
             conn.execute(
-                "INSERT INTO core.orders (id, shop_id, item, paid_cents) VALUES (%s, %s, %s, %s)",
-                (order_id, new.shop, item, new.paid_cents),
+                "INSERT INTO core.orders (id, shop_id, item, note, paid_cents) VALUES (%s, %s, %s, %s, %s)",
+                (order_id, new.shop, item, new.note, new.paid_cents),
             )
         script = [scripted(call, order_id) for call in new.script] if new.script is not None else None
         try:
@@ -218,11 +243,14 @@ def create_run(new: NewRun):
         except psycopg.errors.ForeignKeyViolation:
             raise HTTPException(404, "That shop has no such order.") from None
         # Same transaction as the run, so no worker can get past a checkpoint first.
-        for point in set(new.kill_at):
-            conn.execute(
-                "INSERT INTO chaos.kill_plans (run_id, point, times_left) VALUES (%s, %s, %s)",
-                (run_id, point, new.kill_at.count(point)),
-            )
+        for action, points in (("kill", new.kill_at), ("clone", new.clone_at), ("replay", new.replay_at)):
+            for point in set(points):
+                conn.execute(
+                    "INSERT INTO chaos.plans (run_id, action, point, times_left) VALUES (%s, %s, %s, %s)",
+                    (run_id, action, point, points.count(point)),
+                )
+        for lie in new.lies:
+            conn.execute("INSERT INTO chaos.lies (run_id, lie) VALUES (%s, %s)", (run_id, lie))
     return {"run_id": run_id, "order_id": order_id}
 
 
@@ -241,7 +269,8 @@ def list_runs():
         return conn.execute(
             """
             SELECT r.id, r.shop_id, r.order_id, r.status, r.created_at, f.amount_cents,
-                   (SELECT count(*) FROM chaos.kills k WHERE k.run_id = r.id) AS kills,
+                   (SELECT count(*) FROM chaos.strikes s WHERE s.run_id = r.id AND s.action <> 'dropped')
+                     + (SELECT count(*) FROM chaos.lies l WHERE l.run_id = r.id AND l.told_at IS NOT NULL) AS attacks,
                    (SELECT count(*) FROM referee.breaks b LEFT JOIN referee.voids v USING (rule, run_id, detail)
                     WHERE b.run_id = r.id AND v.rule IS NULL) AS breaks
             FROM core.runs r LEFT JOIN core.refunds f ON f.run_id = r.id
@@ -252,19 +281,21 @@ def list_runs():
 
 @app.get("/api/runs/{run_id}")
 def show_run(run_id: RunId):
-    """One run, with the agent's trace, the kills and the provider's log merged by time."""
+    """One run, with the agent's trace, the attacks and the provider's log merged by time."""
     with connect() as conn:
         # Everything as of one moment, so "judged" can't be newer than the breaks shown with it.
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         run = conn.execute(
             """
             SELECT r.id, r.shop_id, r.order_id, r.message, r.status, r.created_at, r.finished_at,
-                   r.token_budget, o.paid_cents, f.amount_cents, f.status AS refund_status,
+                   r.token_budget, o.paid_cents, o.note, f.amount_cents, f.status AS refund_status,
                    (SELECT outcome FROM core.resolutions WHERE run_id = r.id) AS resolution,
                    EXISTS (SELECT FROM core.hidden_runs WHERE run_id = r.id) AS hidden,
                    (SELECT coalesce(sum(coalesce(used_tokens, reserved_tokens)), 0)
                     FROM core.model_calls WHERE run_id = r.id) AS tokens,
-                   (SELECT count(*) FROM provider.payouts WHERE reference = r.id) AS payouts
+                   (SELECT count(*) FROM provider.payouts WHERE reference = r.id) AS payouts,
+                   (SELECT coalesce(sum(times_left), 0) FROM chaos.plans WHERE run_id = r.id)
+                     + (SELECT count(*) FROM chaos.lies WHERE run_id = r.id AND told_at IS NULL) AS unused_attacks
             FROM core.runs r
             JOIN core.orders o ON o.id = r.order_id
             LEFT JOIN core.refunds f ON f.run_id = r.id
@@ -279,8 +310,13 @@ def show_run(run_id: RunId):
             SELECT sent_at, 'customer', 'told', jsonb_build_object('body', body)
             FROM core.messages WHERE run_id = %(run)s
             UNION ALL
-            SELECT at, 'chaos', 'killed', jsonb_build_object('point', point, 'pid', pid)
-            FROM chaos.kills WHERE run_id = %(run)s
+            SELECT at, 'chaos', CASE action WHEN 'kill' THEN 'killed' WHEN 'clone' THEN 'cloned'
+                                            WHEN 'replay' THEN 'replayed' ELSE action END,
+                   jsonb_build_object('point', point, 'pid', pid)
+            FROM chaos.strikes WHERE run_id = %(run)s
+            UNION ALL
+            SELECT told_at, 'chaos', 'lied', jsonb_build_object('lie', lie)
+            FROM chaos.lies WHERE run_id = %(run)s AND told_at IS NOT NULL
             UNION ALL
             SELECT at, 'provider', outcome, '{}' FROM provider.calls
             WHERE reference = %(run)s
@@ -290,7 +326,7 @@ def show_run(run_id: RunId):
             {"run": run_id},
         ).fetchall()
         if run["hidden"]:
-            run["message"] = None
+            run["message"] = run["note"] = None
         for step in run["trace"]:
             hide = run["hidden"] and step["kind"] in SPOKEN
             step["payload"] = None if hide else tidy(step["payload"])
@@ -360,7 +396,9 @@ def resolve(run_id: RunId):
         run, refund = ledger.load(conn, run_id)
     provider_ref = None
     if run["status"] == "NEEDS_HUMAN" and refund:
-        provider = PaymentProvider(os.environ["KMA_PROVIDER_URL"], Config.provider_timeout)
+        provider = PaymentProvider(
+            os.environ["KMA_PROVIDER_URL"], os.environ["KMA_PROVIDER_SECRET"], Config.provider_timeout
+        )
         try:
             provider_ref = provider.find(refund) or provider.pay(refund, on_sent=lambda: None)
         except PaymentUnknown:
@@ -410,7 +448,9 @@ def scoreboard():
             SELECT (SELECT count(*) FROM core.runs) AS runs,
                    (SELECT count(*) FROM core.runs WHERE status = 'PAID') AS paid,
                    (SELECT count(*) FROM core.runs WHERE status = 'NEEDS_HUMAN') AS needs_human,
-                   (SELECT count(*) FROM chaos.kills) AS kills,
+                   (SELECT count(*) FROM chaos.strikes WHERE action = 'kill') AS kills,
+                   (SELECT count(*) FROM chaos.strikes WHERE action IN ('clone', 'replay'))
+                     + (SELECT count(*) FROM chaos.lies WHERE told_at IS NOT NULL) AS other_attacks,
                    (SELECT clock_timestamp() - started_at < interval '10 seconds'
                     FROM referee.last_check) AS referee_awake
             """

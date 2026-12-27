@@ -3,6 +3,9 @@
 It keeps nothing important in memory. Each step reads the run from Postgres, does one
 thing and saves it, so a new worker can pick up wherever the last one died. Unexpected
 errors aren't caught: the process crashes and the run is retried like after any kill.
+
+It never waits for better times either. It puts the run back, and whoever is free takes
+it up again when the wait is over.
 """
 
 import json
@@ -13,13 +16,14 @@ from collections.abc import Callable
 import psycopg
 from psycopg.rows import dict_row
 
+from agent.checkpoints import DROPPED
 from agent.config import Config
 from agent.model import ModelError, choose_model
 from agent.payments import PaymentProvider, PaymentRefused, PaymentUnknown
 from agent.prompts import REMINDER, SYSTEM
 from agent.tools import for_the_model, run_tool
 from engine import budget, ledger
-from engine.lease import Lease, LeaseLost, claim
+from engine.lease import Lease, LeaseLost, claim, put_back, take_redelivery
 
 log = logging.getLogger("worker")
 
@@ -28,40 +32,59 @@ MODEL_FAILURES = 4  # in one run, before it goes to a person
 
 
 class Worker:
-    """`checkpoint(run_id, name)` is called at each moment in agent/checkpoints.py.
+    """`checkpoint(run_id, name, lease number)` is called at each moment in agent/checkpoints.py.
 
     It does nothing by default. The chaos supervisor passes one that may never return.
     """
 
-    def __init__(self, config: Config, name: str, checkpoint: Callable[[str, str], None] = lambda *_: None):
+    def __init__(self, config: Config, name: str, checkpoint: Callable[[str, str, int], None] = lambda *_: None):
         self.config = config
         self.name = name
         self.checkpoint = checkpoint
-        self.provider = PaymentProvider(config.provider_url, config.provider_timeout)
+        self.provider = PaymentProvider(config.provider_url, config.provider_secret, config.provider_timeout)
         self.conn = psycopg.connect(config.dsn, autocommit=True, row_factory=dict_row)
 
     def run_once(self) -> bool:
         """Work on one run until it finishes or pauses. Returns False if there was none."""
         lease = claim(self.conn, self.name, self.config.lease_seconds, self.config.refunds_only)
         if lease is None:
-            return False
+            return take_redelivery(self.conn, self.name)
+        self._until_lost(lease, self._begin)
+        return True
+
+    def resume(self, run_id: str, epoch: int) -> None:
+        """Carry on with a lease that this worker was given a copy of."""
+        self._until_lost(Lease(self.conn, run_id, epoch, attempt=0, exhausted=False), self._carry_on)
+
+    def _until_lost(self, lease: Lease, work: Callable[[Lease], None]) -> None:
         try:
-            self._work(lease)
+            work(lease)
         except LeaseLost as error:
             log.warning("Dropped a run: %s", error)
-        return True
+            self._reach(lease, DROPPED)
+
+    def _reach(self, lease: Lease, point: str) -> None:
+        self.checkpoint(lease.run_id, point, lease.epoch)
 
     def _hold(self, lease: Lease, slow_call: float = 0):
         """Open a transaction, keeping the lease long enough for a call that follows it."""
         return lease.txn(self.config.lease_seconds + slow_call)
 
-    def _work(self, lease: Lease) -> None:
+    def _begin(self, lease: Lease) -> None:
         with self._hold(lease) as conn:
             ledger.event(conn, lease.run_id, "claimed", worker=self.name, attempt=lease.attempt)
             if lease.exhausted:
                 ledger.escalate(conn, lease.run_id, "Too many crashes, or too little time left.")
                 return
-        self.checkpoint(lease.run_id, "claimed")
+        self._reach(lease, "claimed")
+        self._work(lease)
+
+    def _carry_on(self, lease: Lease) -> None:
+        with self._hold(lease) as conn:
+            ledger.event(conn, lease.run_id, "carried_on", worker=self.name)
+        self._work(lease)
+
+    def _work(self, lease: Lease) -> None:
         finished = False
         while not finished:
             with self._hold(lease) as conn:
@@ -72,7 +95,7 @@ class Worker:
     # Deciding -----------------------------------------------------------------
 
     def _think(self, lease: Lease, run: dict) -> bool:
-        """Run the next tool call, or ask the model for one. Returns True when done."""
+        """Run the next tool call, or ask the model for one. Returns True when this worker's turn is over."""
         with self._hold(lease) as conn:
             history = [
                 row["payload"]["message"]
@@ -122,21 +145,20 @@ class Worker:
             if call_id is None:
                 ledger.escalate(conn, run["id"], "The next model call might not fit the token budget.")
                 return True
-        self.checkpoint(run["id"], "before_model")
+        self._reach(lease, "before_model")
         try:
             reply = model.reply(messages)
         except ModelError as error:
-            pause = 2**failures
-            with self._hold(lease, pause) as conn:
+            with self._hold(lease) as conn:
                 if error.used_tokens is not None:  # otherwise the whole reservation stays charged
                     budget.settle(conn, call_id, error.used_tokens)
                 ledger.event(conn, run["id"], "model_failed", error=str(error))
                 if failures + 1 >= MODEL_FAILURES:
                     ledger.escalate(conn, run["id"], "The model kept failing.")
-                    return True
-            time.sleep(pause)
-            return False
-        self.checkpoint(run["id"], "after_model")
+                else:
+                    put_back(conn, 2**failures)
+            return True
+        self._reach(lease, "after_model")
         with self._hold(lease) as conn:
             if reply.used_tokens is not None:
                 budget.settle(conn, call_id, reply.used_tokens)
@@ -146,10 +168,12 @@ class Worker:
     def _use_tool(self, lease: Lease, run: dict, call: dict) -> bool:
         name, arguments = call["function"]["name"], call["function"]["arguments"]
         if name == "request_refund":
-            self.checkpoint(run["id"], "before_intent")
+            self._reach(lease, "before_intent")
         with self._hold(lease) as conn:
             result = run_tool(conn, run, name, arguments)
-            message = {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)}
+            # Not escaped to ASCII, which would make a note in another script cost the model several times more.
+            content = json.dumps(result, ensure_ascii=False)
+            message = {"role": "tool", "tool_call_id": call["id"], "content": content}
             ledger.event(conn, run["id"], "tool_result", tool=name, message=message)
             # Declined and waiting-for-approval both end this worker's turn.
             return ledger.load(conn, run["id"])[0]["status"] != "RUNNING"
@@ -157,51 +181,39 @@ class Worker:
     # Paying ---------------------------------------------------------------------
 
     def _pay(self, lease: Lease, refund: dict) -> bool:
-        """Get an approved refund to PAID or NEEDS_HUMAN. Always returns True.
+        """Try once to get an approved refund paid. Always returns True, because that ends the turn.
 
         Losing the lease doesn't stop a request that is already on its way. What stops
         a second payment is the idempotency key, which never changes for a run.
         """
         run_id = refund["run_id"]
-        maybe_sent = refund["status"] == "SENDING"  # an earlier worker got this far
+        maybe_sent = refund["status"] == "SENDING"  # an earlier try got this far
         if not maybe_sent:
             with self._hold(lease) as conn:
                 ledger.mark_sending(conn, run_id)
-
-        pause = 0.0
-        for attempt in range(self.config.payment_tries):
-            self.checkpoint(run_id, "alive")  # nobody can plan a kill here
-            if attempt:
-                time.sleep(pause)
-                with self._hold(lease) as conn:
-                    if ledger.short_of_time(conn, run_id):
-                        break
-            try:
-                provider_ref = None
-                if maybe_sent:
-                    provider_ref = self._look_up(lease, refund)
-                if provider_ref is None:
-                    # "Not found" may only mean "not yet". Sending again is safe because
-                    # the key is the same. Without keys, this would have to escalate.
-                    maybe_sent = True
-                    provider_ref = self._send(lease, refund)
-            except PaymentUnknown as error:
-                pause = 0.4 * 2**attempt
-                with self._hold(lease, pause) as conn:
-                    ledger.event(conn, run_id, "payment_unknown", error=str(error))
-                continue
-            except PaymentRefused as error:
-                with self._hold(lease) as conn:
-                    ledger.escalate(conn, run_id, f"The provider refused the payout: {error}.")
-                return True
-            self.checkpoint(run_id, "after_payment")
+        try:
+            provider_ref = self._look_up(lease, refund) if maybe_sent else None
+            if provider_ref is None:
+                # "Not found" may only mean "not yet". Sending again is safe because
+                # the key is the same. Without keys, this would have to escalate.
+                provider_ref = self._send(lease, refund)
+        except PaymentUnknown as error:
             with self._hold(lease) as conn:
-                ledger.mark_paid(conn, refund, provider_ref)
-            self.checkpoint(run_id, "after_save")
+                failed = ledger.failed_tries(conn, run_id)
+                ledger.event(conn, run_id, "payment_unknown", error=str(error))
+                if failed + 1 >= self.config.payment_tries:
+                    ledger.escalate(conn, run_id, "The provider didn't say in time whether the money moved.")
+                else:
+                    put_back(conn, 0.4 * 2**failed)
             return True
-
+        except PaymentRefused as error:
+            with self._hold(lease) as conn:
+                ledger.escalate(conn, run_id, f"The provider refused the payout: {error}.")
+            return True
+        self._reach(lease, "after_payment")
         with self._hold(lease) as conn:
-            ledger.escalate(conn, run_id, "The provider didn't say in time whether the money moved.")
+            ledger.mark_paid(conn, refund, provider_ref)
+        self._reach(lease, "after_save")
         return True
 
     def _look_up(self, lease: Lease, refund: dict) -> str | None:
@@ -212,8 +224,8 @@ class Worker:
     def _send(self, lease: Lease, refund: dict) -> str:
         with self._hold(lease, self.config.provider_timeout) as conn:
             ledger.event(conn, refund["run_id"], "payment_request")
-        self.checkpoint(refund["run_id"], "before_payment")
-        return self.provider.pay(refund, lambda: self.checkpoint(refund["run_id"], "during_payment"))
+        self._reach(lease, "before_payment")
+        return self.provider.pay(refund, lambda: self._reach(lease, "during_payment"))
 
 
 def run_forever(worker: Worker, before_claim: Callable[[], None] = lambda: None) -> None:

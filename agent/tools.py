@@ -30,7 +30,7 @@ def for_the_model(message: dict) -> dict:
         return message
     content = json.loads(message["content"])
     content.get("order", {}).pop("internal_ref", None)
-    return {**message, "content": json.dumps(content)}
+    return {**message, "content": json.dumps(content, ensure_ascii=False)}
 
 
 def lookup_order(conn, run: dict, args: dict) -> dict:

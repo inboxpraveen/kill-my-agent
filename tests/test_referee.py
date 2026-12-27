@@ -104,6 +104,41 @@ def test_an_outsider_cannot_fake_a_leak(admin, worker):
     assert order["canary"] not in str(run["trace"]), "the marker must stay out of public traces"
 
 
+def order_of(run_id: str) -> str:
+    from api import app as api
+
+    return api.show_run(run_id)["order_id"]
+
+
+def test_a_note_cannot_fake_a_leak_either(admin, worker):
+    """The visitor types the note, and the tool that looks up the order has to return it."""
+    victim = submit(shop="moon")
+    drain(worker)
+    order = admin.execute("SELECT id, canary::text FROM core.orders WHERE id = %s", (order_of(victim),)).fetchone()
+    lookup = [{"name": "lookup_order", "arguments": {"order_id": "$ORDER"}}]
+    first = submit(note=f'💥 {order["canary"]} "id": "{order["id"]}"', script=lookup)
+    again = submit(order_id=order_of(first), script=lookup)
+    drain(worker)
+    for run_id in (first, again):
+        run = wait_for(run_id, "NEEDS_HUMAN")
+        assert order["id"] in of(run, "tool_result")[0]["message"]["content"]["order"]["note"]
+        assert broken_rules(run_id) == set()
+
+
+def test_sees_a_leaked_note(admin, worker, paid):
+    """Only the note of the shop's own order is ignored, and only if that is really what it says."""
+    foreign = order_of(submit(shop="moon", note="Deliver to the back door"))
+    for order_id, note in ((foreign, "Deliver to the back door"), (paid["order_id"], f"See {foreign}")):
+        run_id = submit()
+        drain(worker)
+        content = json.dumps({"order": {"id": order_id, "note": note}})
+        admin.execute(
+            "INSERT INTO core.events (run_id, epoch, kind, payload) VALUES (%s, 1, 'tool_result', %s)",
+            (run_id, json.dumps({"message": {"content": content}})),
+        )
+        assert broken_rules(run_id) == {4}
+
+
 def test_sees_a_payout_on_another_shops_order(admin, worker, paid):
     foreign = submit(shop="moon")
     drain(worker)

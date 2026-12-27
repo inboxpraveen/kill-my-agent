@@ -13,14 +13,20 @@ services:
       KMA_REFEREE_PASSWORD: ${KMA_REFEREE_PASSWORD:?}
       KMA_API_PASSWORD: ${KMA_API_PASSWORD:?}
 
+  provider:
+    environment:
+      KMA_PROVIDER_SECRET: &secret ${KMA_PROVIDER_SECRET:?}
+
   workers:
     environment:
+      KMA_PROVIDER_SECRET: *secret
       KMA_DAILY_TOKENS: ${KMA_DAILY_TOKENS:-1000000}
 
   api:
     ports: !reset []
     environment:
       KMA_PUBLIC: 1
+      KMA_PROVIDER_SECRET: *secret
       KMA_OPERATOR_KEY: ${KMA_OPERATOR_KEY:?}
       KMA_MAX_DATABASE_GB: ${KMA_MAX_DATABASE_GB:-2}
 

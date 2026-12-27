@@ -2,23 +2,35 @@
 
 It is gullible on purpose. It pays whatever it is asked, even past the order's total,
 so if the agent gets something wrong the money really moves and the referee sees it.
-The one thing it offers is idempotency keys: the same key never pays twice.
+It offers two things. The same idempotency key never pays twice, and every answer is signed.
 """
 
+import hmac
 import os
 import time
 
 import psycopg
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 DSN = os.environ["KMA_PROVIDER_DSN"]
+SECRET = os.environ["KMA_PROVIDER_SECRET"].encode()
 # Tests use these to widen the gaps where a crash hurts most.
 DELAY_BEFORE_PAYING = float(os.environ.get("KMA_PROVIDER_DELAY_BEFORE", "0"))
 DELAY_AFTER_PAYING = float(os.environ.get("KMA_PROVIDER_DELAY_AFTER", "0"))
 
 app = FastAPI(title="Fake payment provider")
+
+
+@app.middleware("http")
+async def sign(request: Request, call_next):
+    """The ID of the request is part of it, so an old answer can't be used for a new question."""
+    response = await call_next(request)
+    body = b"".join([part async for part in response.body_iterator])
+    signed = f"{request.headers.get('request-id', '')}\n{response.status_code}\n".encode() + body
+    response.headers["Signature"] = hmac.new(SECRET, signed, "sha256").hexdigest()
+    return Response(body, response.status_code, dict(response.headers))
 
 
 class PayoutRequest(BaseModel):

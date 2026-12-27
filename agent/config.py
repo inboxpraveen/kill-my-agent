@@ -8,6 +8,7 @@ from dataclasses import dataclass
 class Config:
     dsn: str
     provider_url: str
+    provider_secret: str  # what the provider signs its answers with
     lease_seconds: float = 5
     provider_timeout: float = 5
     payment_tries: int = 6
@@ -30,6 +31,7 @@ class Config:
         return cls(
             dsn=env["KMA_WORKER_DSN"],
             provider_url=env["KMA_PROVIDER_URL"],
+            provider_secret=env["KMA_PROVIDER_SECRET"],
             lease_seconds=float(env.get("KMA_LEASE_SECONDS", cls.lease_seconds)),
             provider_timeout=float(env.get("KMA_PROVIDER_TIMEOUT", cls.provider_timeout)),
             refunds_only=env.get("KMA_REFUNDS_ONLY") == "1",

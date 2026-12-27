@@ -10,3 +10,6 @@ CHECKPOINTS = {
     "after_payment": "The provider has answered, the result isn't saved",
     "after_save": "The result is saved, the worker is about to move on",
 }
+
+# Not a moment to attack. The worker reports that somebody else has the run now.
+DROPPED = "dropped"

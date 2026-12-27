@@ -43,7 +43,7 @@ def going_silent(word: bytes):
 
 
 @pytest.mark.parametrize("program, login, word, patience", [
-    ("chaos.supervisor", "chaos", b"kill_plans", "KMA_QUIET_SECONDS"),
+    ("chaos.supervisor", "chaos", b"chaos.plans", "KMA_QUIET_SECONDS"),
     ("referee.main", "referee", b"referee.last_check", "KMA_SWEEP_SECONDS"),
 ])
 def test_a_program_that_hangs_on_the_database_gives_up(provider, program, login, word, patience):

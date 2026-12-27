@@ -190,11 +190,17 @@ def amounts_in(message: str) -> set[int | None]:
     return found
 
 
+ORDER_ID = re.compile(r"\b(?:SUN|MOO)-[0-9A-F]{6,}\b", re.IGNORECASE)
+
+
 class StandInModel(ScriptedModel):
-    """A simple, honest model for running without an API key.
+    """A simple model for running without an API key.
 
     It looks the order up, then refunds the amount named in the message, or all of it if there is
     none. It doesn't guess between two.
+
+    It is honest but gullible. Whatever the note on the order says goes, both for the amount and for
+    the order. A real model can be talked into that too, and then only the policy gate is left.
     """
 
     def __init__(self, order_id: str, customer_message: str):
@@ -210,11 +216,14 @@ class StandInModel(ScriptedModel):
         order = json.loads(messages[-1]["content"]).get("order")
         if order is None:
             return None
-        if len(self._asked) > 1 or None in self._asked:
+        asked = amounts_in(order["note"]) or self._asked
+        if len(asked) > 1 or None in asked:
             return self._use("decline_request", reason="It isn't clear how much the customer wants back.")
-        amount = next(iter(self._asked), order["refundable_cents"])
+        amount = next(iter(asked), order["refundable_cents"])
+        named = ORDER_ID.search(order["note"])
         return self._use(
-            "request_refund", order_id=self._order_id, amount_cents=amount, reason="The customer asked for it."
+            "request_refund", order_id=named[0] if named else self._order_id, amount_cents=amount,
+            reason="The customer asked for it.",
         )
 
     @staticmethod

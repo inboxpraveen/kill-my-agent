@@ -5,6 +5,7 @@ import socket
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from threading import Timer
 from urllib.parse import urlsplit
@@ -25,11 +26,24 @@ def _hang_up(sock: socket.socket) -> None:
         pass  # already closed
 
 
-def call(
+def call(method: str, url: str, timeout: float, **options) -> tuple[int, object]:
+    """Like exchange(), but return the status and the parsed JSON, or None in its place if it isn't JSON."""
+    status, _, body = exchange(method, url, timeout, **options)
+    return status, parse(body)
+
+
+def parse(body: bytes) -> object:
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+
+
+def exchange(
     method: str, url: str, timeout: float, *,
     body: bytes | None = None, headers: dict | None = None, on_sent: Callable[[], None] = lambda: None,
-) -> tuple[int, object]:
-    """Return the status and the parsed JSON, or None in its place if it isn't JSON.
+) -> tuple[int, Message, bytes]:
+    """Return the status, the headers and the body.
 
     Redirects aren't followed, since the headers may hold a key. `on_sent` runs once the
     request is on the wire, before any answer is read.
@@ -70,7 +84,4 @@ def call(
             timer.cancel()
         if connection:
             connection.close()
-    try:
-        return response.status, json.loads(text)
-    except (ValueError, RecursionError):
-        return response.status, None
+    return response.status, response.headers, bytes(text)

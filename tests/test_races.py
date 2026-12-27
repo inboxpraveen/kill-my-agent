@@ -74,6 +74,7 @@ def test_not_found_can_mean_not_yet(provider):
         run_id = submit()
         process = WorkerProcess(env={"KMA_PROVIDER_URL": url})
         run_until(process, run_id, "during_payment")
+        time.sleep(0.3)  # Windows throws away what the provider hasn't read yet when the sender dies
         process.kill()
         config = Config(**{**vars(Config.from_env()), "provider_url": url, "provider_timeout": 6})
         rescuer = Worker(config, "rescuer")
