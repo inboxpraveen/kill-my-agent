@@ -177,7 +177,10 @@ def settle(
 
 
 def close(conn: psycopg.Connection, job_id: str, *, by: str, reason: str = "Closed by a person") -> bool:
-    """End a job that waits for a person, for good. Its handler doesn't run again. Returns False if it doesn't wait."""
+    """End a job that waits for a person, for good. Its handler doesn't run again. Returns False if it doesn't wait.
+
+    If something may or may not have happened, `settle` that first.
+    """
     with together(conn):
         closed = conn.execute(
             """
@@ -186,9 +189,12 @@ def close(conn: psycopg.Connection, job_id: str, *, by: str, reason: str = "Clos
             """,
             (reason, job_id),
         )
-        if closed.rowcount:
-            note(conn, job_id, "closed", by=by, reason=reason)
-        return bool(closed.rowcount)
+        if not closed.rowcount:
+            return False
+        if conn.execute("SELECT 1 FROM actonce.actions WHERE job_id = %s AND status = 'SENDING'", (job_id,)).rowcount:
+            raise ValueError(f"Job {job_id} did something that may or may not have happened. Settle that first")
+        note(conn, job_id, "closed", by=by, reason=reason)
+        return True
 
 
 def _continue(conn: psycopg.Connection, job_id: str, status: str) -> bool:

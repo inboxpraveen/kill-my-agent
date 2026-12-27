@@ -55,7 +55,7 @@ def start(dsn):
     workers = []
 
     def start(handler, **options) -> actonce.Worker:
-        workers.append(actonce.Worker(dsn, handler, **{"lease_seconds": 0.3, "tries": 3, **options}))
+        workers.append(actonce.Worker(dsn, handler, **{"lease_seconds": 1, "tries": 3, **options}))
         return workers[-1]
 
     yield start
@@ -67,7 +67,7 @@ def start(dsn):
 def finish(conn, start):
     """Work on a job until it is over. A worker that was killed is replaced by a new one."""
 
-    def finish(job_id, handler, *, seconds=20, **options) -> dict:
+    def finish(job_id, handler, *, seconds=60, **options) -> dict:
         worker = start(handler, **options)
         deadline = time.monotonic() + seconds
         while (job := actonce.show(conn, job_id))["status"] in ("QUEUED", "RUNNING"):

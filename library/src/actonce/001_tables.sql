@@ -74,8 +74,9 @@ BEGIN
       ('WAITING', 'READY'), ('WAITING', 'REFUSED'), ('READY', 'SENDING'), ('READY', 'REFUSED'),
       ('SENDING', 'DONE'), ('SENDING', 'REFUSED')) THEN
     RAISE EXCEPTION '% of job % can''t go from % to %', OLD.name, OLD.job_id, OLD.status, NEW.status;
-  ELSIF NEW.sends > OLD.sends AND (NEW.status <> 'SENDING' OR (OLD.sends > 0
-      AND extract(epoch FROM clock_timestamp() - OLD.first_sent_at)::float8 >= OLD.can_repeat_for)) THEN
+  ELSIF NEW.sends > OLD.sends AND (NEW.status <> 'SENDING' OR (OLD.sends > 0 AND (OLD.can_repeat_for = 0
+      -- It is less than 0 if somebody set the clock back.
+      OR extract(epoch FROM clock_timestamp() - OLD.first_sent_at) NOT BETWEEN 0 AND OLD.can_repeat_for))) THEN
     RAISE EXCEPTION '% of job % must not be sent again', OLD.name, OLD.job_id;
   ELSIF NEW.sends < OLD.sends THEN
     RAISE EXCEPTION '% of job % has been sent', OLD.name, OLD.job_id;
