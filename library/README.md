@@ -106,7 +106,7 @@ actonce.show(conn, "refund:order-17")                 # everything about it
 actonce.history(conn, "refund:order-17")              # what happened, step by step
 ```
 
-After `decline`, or `settle` with `happened=False`, the job goes on and `once` raises `Refused`. If your handler doesn't catch it, the job comes back to you, and you can close it. A job that ran out of budget needs a new one: `retry(..., budget=50_000)`.
+After `decline`, or `settle` with `happened=False`, the job goes on and `once` raises `Refused`. If your handler doesn't catch it, the job comes back to you, and you can close it. To end a job without its handler running again, for example because you have paid by hand, use `close(..., unknown=True)`. You can still `settle` it afterwards. A job that ran out of budget needs a new one: `retry(..., budget=50_000)`.
 
 All of these use your connection, and so does `add`. They behave like any other statement on it: an order and its job are saved together or not at all, and without `autocommit` nothing is saved until you commit.
 

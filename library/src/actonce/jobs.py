@@ -156,12 +156,15 @@ def settle(
 
     If it happened, the job goes on with the receipt you give. If it didn't, `Job.once` raises `Refused`. It is
     never sent again. If it should be, add a new job, but first make sure that the old request can't arrive late.
+
+    On a closed job this is only written down. Its handler doesn't run again.
     """
     if happened == (receipt is None):
         raise ValueError("What happened needs a receipt, and what didn't can't have one")
     status, reason = ("DONE", None) if happened else ("REFUSED", "A person says that it didn't happen")
     with together(conn):
-        if not _continue(conn, job_id, "NEEDS_HUMAN"):
+        closed = conn.execute("SELECT 1 FROM actonce.jobs WHERE id = %s AND status = 'CLOSED' FOR UPDATE", (job_id,))
+        if not closed.rowcount and not _continue(conn, job_id, "NEEDS_HUMAN"):
             return False
         settled = conn.execute(
             """
@@ -176,10 +179,13 @@ def settle(
         return True
 
 
-def close(conn: psycopg.Connection, job_id: str, *, by: str, reason: str = "Closed by a person") -> bool:
+def close(
+    conn: psycopg.Connection, job_id: str, *, by: str, reason: str = "Closed by a person", unknown: bool = False
+) -> bool:
     """End a job that waits for a person, for good. Its handler doesn't run again. Returns False if it doesn't wait.
 
-    If something may or may not have happened, `settle` that first.
+    If something may or may not have happened, say `unknown=True` to close it all the same. You can still
+    `settle` it afterwards.
     """
     with together(conn):
         closed = conn.execute(
@@ -191,9 +197,10 @@ def close(conn: psycopg.Connection, job_id: str, *, by: str, reason: str = "Clos
         )
         if not closed.rowcount:
             return False
-        if conn.execute("SELECT 1 FROM actonce.actions WHERE job_id = %s AND status = 'SENDING'", (job_id,)).rowcount:
-            raise ValueError(f"Job {job_id} did something that may or may not have happened. Settle that first")
-        note(conn, job_id, "closed", by=by, reason=reason)
+        unsettled = conn.execute("SELECT 1 FROM actonce.actions WHERE job_id = %s AND status = 'SENDING'", (job_id,))
+        if unsettled.rowcount and not unknown:
+            raise ValueError(f"Something in job {job_id} may or may not have happened. To close it anyway: unknown=True")
+        note(conn, job_id, "closed", by=by, reason=reason, unknown=bool(unsettled.rowcount))
         return True
 
 
