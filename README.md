@@ -79,6 +79,24 @@ Tick it on the page, or send `"hard": true`. The payment provider then knows no 
 
 The rules stay the same. What changes is the price of keeping them. The agent may ask once, ever. After that it can only look whether the money has moved, and if it can't find out, it stops for a person. Kill it right before the payment and that is what you get: nothing was paid, and it says that it doesn't know.
 
+## Attack your own agent
+
+The same attacks work on an agent of yours, in any language. It needs Python and nothing else: no Docker, no database, no model.
+
+```bash
+python -m attack python examples/naive.py
+```
+
+```text
+ATTACK                          ENDED        PAID OUT  VERDICT
+no attack                       PAID         once      works
+kill, before the money moves    PAID         once      survived
+kill, after the money moved     PAID         2 times   BROKE RULE 1 AND 2
+...
+```
+
+Put your own command at the end. [docs/your-agent.md](docs/your-agent.md) says what your agent has to do for that. It also shows what happens to a LangGraph agent, depending on where its idempotency key comes from.
+
 ## How a break is judged
 
 A separate program, the **referee**, compares the refund requests, the ledger and the payment provider's own log. It uses plain SQL checks, not an LLM, and shares no code with the agent.
@@ -142,6 +160,8 @@ kill-my-agent/
 ├── provider/       Fake payment provider
 ├── chaos/          Runs the workers and attacks them
 ├── referee/        Independent rule checker
+├── attack/         The same attacks, for your own agent
+├── examples/       Agents to try them on
 ├── db/             Tables, roles and row-level security, applied in order
 ├── scripts/        Makes the secrets for a public server
 ├── postmortems/    One write-up per confirmed break
@@ -166,7 +186,7 @@ uv run pytest -n 8
 - [ ] **v0.2 Live:** public arena with **Kill**, **Be the model** and the scoreboard
 - [x] **v0.3 Nastier:** Clone, Lie, Replay, Inject and Burn
 - [x] **v0.4 Hard mode:** a provider with no idempotency keys
-- [ ] **v0.5 Bring your own agent:** run the same attacks against other frameworks
+- [x] **v0.5 Bring your own agent:** run the same attacks against other frameworks
 - [ ] **v1.0 Engine:** release `engine/` as a standalone Postgres library
 
 ## Fair play
