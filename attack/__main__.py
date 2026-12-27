@@ -4,7 +4,10 @@ What your agent has to do for that is in docs/your-agent.md.
 """
 
 import argparse
+import signal
 import sys
+import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -23,7 +26,7 @@ def options() -> argparse.Namespace:
     parser.add_argument("--times", type=int, default=1, help="repeat every attack, because some need luck (default: 1)")
     parser.add_argument("--seconds", type=float, default=60, help="how long the agent has for a job (default: 60)")
     parser.add_argument("--at-once", type=int, default=4, help="how many attacks run side by side (default: 4)")
-    parser.add_argument("--folder", type=Path, default=Path.cwd(), help="where to run the command")
+    parser.add_argument("--folder", type=Path, default=Path.cwd(), help="where to run the command (default: here)")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="what starts your agent")
     chosen = parser.parse_args()
     if not chosen.command:
@@ -69,6 +72,8 @@ def main() -> int:
     print(f"{'ATTACK':<32}{'ENDED':<13}{'PAID OUT':<10}VERDICT")
     try:
         quiet = attempt(NO_ATTACK, usual=0).run()
+        if quiet.ended == PAID:  # the first start is often a slow one, and some kills go by the time it takes
+            quiet = min(quiet, attempt(NO_ATTACK, usual=0).run(), key=lambda each: (not each.broken, each.seconds))
     except OSError as error:
         print(f"Can't start {chosen.command[0]}: {error}")
         return NOT_JUDGED
@@ -86,6 +91,8 @@ def main() -> int:
         ]
         try:
             for same in trials:
+                while not all(trial.done() for trial in same):
+                    time.sleep(0.05)  # on Windows, nothing interrupts result()
                 done = [trial.result() for trial in same]
                 outcomes += done
                 print(row(*worst(done)), flush=True)
@@ -111,5 +118,18 @@ def main() -> int:
     return BROKEN if broken else SURVIVED
 
 
+def run() -> int:
+    """Whatever goes wrong in here is no verdict on the agent."""
+    sys.stdout.reconfigure(errors="replace")  # agents print what they like, and not every console can show it
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(NOT_JUDGED))
+    try:
+        return main()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    return NOT_JUDGED
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

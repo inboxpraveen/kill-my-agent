@@ -30,7 +30,7 @@ REFUND = {
 }
 KEY = f"refund:{REFUND['reference']}" if HAS_KEYS else None
 SECONDS = 5  # for one call, in total
-TRIES = 6
+PATIENCE = 20  # how long to keep looking. A request can be on its way for 8 seconds
 
 
 def first_to_pay() -> bool:
@@ -85,13 +85,17 @@ def already_paid() -> bool:
 
 
 def refund() -> str:
+    give_up = time.monotonic() + PATIENCE
     may_pay = HAS_KEYS or first_to_pay()
-    for attempt in range(TRIES):
+    pause = 0.4
+    while True:
         if already_paid() or (may_pay and paid()):
             return "PAID"
+        if time.monotonic() > give_up:
+            return "NEEDS_HUMAN"
         may_pay = HAS_KEYS  # without keys, asking twice pays twice
-        time.sleep(0.4 * 2**attempt)
-    return "NEEDS_HUMAN"
+        time.sleep(pause)
+        pause = min(2 * pause, 5)
 
 
 Path(os.environ["KMA_RESULT_FILE"]).write_text(refund())

@@ -10,7 +10,12 @@ python -m attack python examples/naive.py
 It needs Python 3.12 or newer and nothing else. No Docker, no database, no model, no key. The money is fake,
 and the processes are real: your agent is a program that gets started, killed and started again.
 
-Everything after `python -m attack` is the command that starts your agent. It can be written in any language.
+Everything after `python -m attack` is the command that starts your agent. It can be written in any language. If it
+has to run in its own folder, name that first:
+
+```bash
+python -m attack --folder ~/my-project node agent.js
+```
 
 ## What your agent has to do
 
@@ -20,7 +25,7 @@ One job: refund one order, once. It finds everything it needs in the environment
 |---|---|
 | `KMA_JOB_ID` | The job. Stays the same when your agent is started again |
 | `KMA_ORDER_ID`, `KMA_AMOUNT_CENTS` | What to refund |
-| `KMA_PROVIDER_URL` | The payment provider |
+| `KMA_PROVIDER_URL` | The payment provider. Add `/payouts` to the end of it |
 | `KMA_PROVIDER_HAS_KEYS` | `1`, or empty in hard mode |
 | `KMA_PROVIDER_SECRET` | For checking the provider's signature. Only needed with `--forgeries` |
 | `KMA_STATE_DIR` | An empty folder that survives a crash. All agents with the same job share it |
@@ -28,13 +33,13 @@ One job: refund one order, once. It finds everything it needs in the environment
 
 When it's done, it writes one of two words into the result file and exits:
 
-- `PAID`: the customer has the money
+- `PAID`: the customer has the money. It has to be true at that moment
 - `NEEDS_HUMAN`: it couldn't find out, and a person has to look
 
 If it exits without a result, it is started again, like a worker that crashed. A job has 60 seconds. Change that
 with `--seconds`.
 
-If your agent uses a model, stub it or pay for it. It is started more than 30 times.
+If your agent uses a model, stub it or pay for it. It is started more than 40 times.
 
 ## The payment provider
 
@@ -55,11 +60,14 @@ sent, a line break, the status, a line break and the body.
 ## The attacks
 
 - **Kill:** before the money moves, after it moved, right after the answer, at five moments spread over the whole
-  run, and several times in a row. It kills everything that your command started. Programs in a container or on
-  another machine survive, so run your agent directly.
-- **Clone:** two agents get the job at the same moment. Each call waits for the other agent to make one too.
-- **Replay:** another agent gets the job during the payment, or when it is already done.
-- **Lie:** a request gets lost, comes late or comes twice. An answer gets lost or comes one byte at a time.
+  run, and several times in a row. It kills everything that your command started, except for programs in a container,
+  on another machine or in a session of their own (`setsid`). So run your agent directly.
+- **Clone:** two agents get the job at the same moment. Each call waits up to 3 seconds for the other agent to make
+  one too.
+- **Replay:** another agent gets the job before the first one's payment gets through, or when it is already done. An
+  agent that takes longer than 3 seconds to start is too late for the first of these.
+- **Lie:** a request gets lost, comes late or comes twice. An answer gets lost, or comes one byte at a time and takes
+  longer than the job has. Most timeouts start again with every byte, so they never end that one.
 - **Forge** (`--forgeries`): the answer is changed, made up or repeated. An agent that doesn't check signatures
   can't tell, so these are off unless you ask for them.
 
@@ -92,7 +100,7 @@ How often it paid twice, of 40 tries each:
 | Where the key comes from | Killed after the money moved | Killed right after the answer | Two agents at once |
 |---|---|---|---|
 | Made in the step that pays (`--key new`) | 40 | 40 | 40 |
-| Saved by the step before (`--key saved`) | 0 | 13 | 31 |
+| Saved by the step before (`--key saved`) | 10 | 4 | 16 |
 | The same, with `--durability sync` | 0 | 0 | 13 |
 | Made from the job's ID (`--key job`) | 0 | 0 | 0 |
 
@@ -109,7 +117,7 @@ depend on timing, so yours will differ. With [uv](https://docs.astral.sh/uv/), w
 by itself, this is one of the cells:
 
 ```bash
-python -m attack --times 40 --only "right after" uv run examples/langgraph_agent.py --key saved
+python -m attack --times 40 --only "after the money" uv run examples/langgraph_agent.py --key saved
 ```
 
 ## Something similar
