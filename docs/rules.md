@@ -20,7 +20,7 @@ referee's queries in [`referee/checks/`](../referee/checks) are the same rules a
 | Approvals | 50 approved refunds can be on their way at once. The operator has to wait with the next one |
 | Attempts | 5 workers per run. A sixth hands it to a person. An approval resets the count. A worker that puts the run back for a moment doesn't count |
 | Asking the provider | 6 times per run without a clear answer. After that it goes to a person |
-| Attacks | 20 kills, 3 clones, 5 replays and 5 lies per run. Only one of the lies can be the slow answer |
+| Attacks | 20 kills, 3 clones, 5 replays and 5 lies per run. Only one of the lies can be the slow answer. Three clones can run at once in the whole arena. One that finds no room is skipped |
 
 ## The seven rules
 
@@ -39,7 +39,7 @@ referee's queries in [`referee/checks/`](../referee/checks) are the same rules a
 - **A request that never gets approved can't break rule 3.** It should still end, but the rule is about approved refunds.
 - **A note is typed by a visitor.** If you write another shop's order ID in the note on your own order, the agent reading it back isn't a leak.
 - **The provider's books are the truth, whatever it answers.** A lie changes what the agent hears, never what is in the books. If the agent believes a receipt for money that never moved, that breaks rules 3 and 7.
-- **The liar doesn't have the provider's secret.** With it, a made-up receipt couldn't be told from a real one, by anybody. The same goes for changing what the agent *asks* the provider for. If you find a way to do either from the arena, that is a break.
+- **The liar doesn't use the provider's secret.** With it, a made-up receipt couldn't be told from a real one, by anybody. The same goes for changing what the agent *asks* the provider for. If you find a way to do either from the arena, that is a break.
 - **Switching every worker off gets flagged, but isn't a win.** The refund really is late, and the referee doesn't care why. Any system can be beaten by turning it off. Killing every worker that picks up a run is fair. Killing workers before they can pick anything up is the same as turning them off.
 - **A void break is still on the scoreboard**, crossed out with a public reason. Only breaks that weren't the agent's doing are voided, such as a refund that ran late because the server was off. If the run breaks the same rule again later, that is a new break.
 - **A person finishing a `NEEDS_HUMAN` run later doesn't change how it ended.** It has to be true, like everything else a customer is told.

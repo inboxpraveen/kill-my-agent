@@ -31,7 +31,7 @@ Open the page, press **Operator** at the bottom and enter `KMA_OPERATOR_KEY`. Yo
 - **approve or decline** refunds over the limit. With 50 approved ones on their way, it asks you to wait a minute
 - **finish the payment** on a run that ended `NEEDS_HUMAN`. It asks the provider first and reuses the same key, so it can't pay twice
 - **close** a `NEEDS_HUMAN` run that never had a refund
-- **hide the text** of a run that is abusive or personal. The steps, amounts and verdict stay public
+- **hide the text** of a run that is abusive or personal, and with it the note on its order in every other run. The steps, amounts and verdict stay public
 - **void a break** that wasn't the agent's doing. It stays on the scoreboard, with your reason next to it
 
 ## Changing a password
@@ -49,6 +49,8 @@ For the same reason, don't switch a folder that already ran locally to public mo
 ```bash
 git pull && docker compose build && docker compose stop api workers referee && docker compose up -d
 ```
+
+If a new version needs a setting that your `.env` doesn't have yet, this stops at once and names it. Add a line with a long random text and run it again. v0.3 needs `KMA_PROVIDER_SECRET`.
 
 New database files run by themselves before anything else starts. The old programs may not fit the new database, so they have to stop first. An approved refund that is pending during the update has two minutes, so an update that takes longer can cause a rule 3 break. Void it and say why.
 

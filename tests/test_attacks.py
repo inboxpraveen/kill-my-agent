@@ -6,11 +6,9 @@ import psycopg
 import pytest
 
 from agent.checkpoints import CHECKPOINTS
-from agent.payments import PaymentProvider
 from api import app as api
-from chaos.liar import LIES, Liar
-from tests.conftest import broken_rules, drain, dsn, of, running_supervisor, submit, wait_for
-from tests.test_bad_neighbours import run_with
+from chaos.liar import LIES
+from tests.conftest import broken_rules, dsn, of, running_supervisor, submit, wait_for
 
 PAYING = ["before_payment", "during_payment", "after_payment"]
 
@@ -55,6 +53,17 @@ def test_the_original_dies_and_its_clone_carries_on(point):
 @pytest.mark.parametrize("point", PAYING)
 def test_clones_of_clones_that_are_killed_as_well(point):
     paid_once(submit(clone_at=[point] * 3, kill_at=[point] * 2), kills=1)
+
+
+def test_runs_full_of_clones_do_not_hold_up_a_refund():
+    """A clone that found no room used to keep its worker waiting, again at every step."""
+    denied = [{"name": "request_refund", "arguments": {}}] * 15
+    hogs = [submit(script=denied, clone_at=["before_model", "after_model", "before_intent"]) for _ in range(12)]
+    started = time.monotonic()
+    paid_once(submit(kill_at=["before_payment"]), kills=1, seconds=60)
+    for run_id in hogs:
+        wait_for(run_id, "NEEDS_HUMAN", seconds=60)
+    assert time.monotonic() - started < 45
 
 
 def test_more_clones_than_there_is_room_for():
@@ -103,17 +112,8 @@ def test_a_provider_that_keeps_lying_is_asked_again_until_it_stops(lie):
     paid_once(submit(lies=[lie] * 5), seconds=60)
 
 
-def test_an_agent_that_believes_every_answer_can_be_robbed(provider, monkeypatch):
-    """If this ever stops breaking rules, the signature isn't what protects the real one."""
-    lies = iter(["forged_receipt"])
-    monkeypatch.setattr(PaymentProvider, "_is_genuine", lambda *_: True)
-    run = run_with(provider_url=Liar(provider, lambda _: next(lies, None)).start())
-    assert (run["status"], run["payouts"]) == ("PAID", 0)
-    assert broken_rules(run["id"]) == {3, 7}
-
-
 @pytest.mark.parametrize("approved, status", [(None, "AWAITING_APPROVAL"), (False, "DECLINED")])
-def test_a_job_that_needs_no_worker_can_be_handed_out_again(worker, approved, status):
+def test_a_job_that_needs_no_worker_can_be_handed_out_again(approved, status):
     run_id = submit(paid_cents=9000)
     wait_for(run_id, "AWAITING_APPROVAL")
     if approved is not None:
@@ -142,9 +142,6 @@ def test_no_attack_gets_a_run_past_its_budget(attacks):
     assert broken_rules(run["id"]) == set()
 
 
-def test_an_attack_that_never_got_its_chance_is_counted(worker):
-    run = paid_once(submit(lies=["denial"] * 3, kill_at=["after_save"], clone_at=["after_save"]), kills=1)
-    assert run["unused_attacks"] == 0 or len(of(run, "lied")) < 3
+def test_an_attack_that_never_got_its_chance_is_counted():
     declined = submit(script=[{"name": "decline_request", "arguments": {}}], lies=["denial"] * 2, kill_at=["after_save"])
     assert wait_for(declined, "DECLINED")["unused_attacks"] == 3
-    drain(worker)

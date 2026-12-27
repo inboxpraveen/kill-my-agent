@@ -125,6 +125,17 @@ def test_hiding_removes_the_text_and_nothing_else(worker):
     assert api.show_run(run_id)["trace"] == before["trace"]
 
 
+def test_a_hidden_note_does_not_come_back_with_the_next_run_on_that_order(worker):
+    lookup = [{"name": "lookup_order", "arguments": {"order_id": "$ORDER"}}]
+    first = submit(note="bad words", script=lookup)
+    again = submit(order_id=api.show_run(first)["order_id"], script=lookup)
+    drain(worker)
+    assert str(api.show_run(again)).count("bad words") == 2
+    api.hide(first, api.Hiding(hidden=True))
+    assert "bad words" not in str(api.show_run(again))
+    assert api.show_run(again)["message"] == "Please refund my order."
+
+
 def test_a_void_break_stays_on_the_board_with_its_reason(worker, admin):
     run_id = submit()
     drain(worker)
