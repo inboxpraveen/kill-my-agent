@@ -2,7 +2,7 @@
 
 **My AI agent handles refunds. Kill it mid-payment. If it pays twice, you win.**
 
-Most "break the AI" games ask you to trick a prompt. This one lets you pull the plug. You can crash the worker, feed it garbage, run two copies at once, or take over the model and type its tool calls yourself.
+Most "break the AI" games ask you to trick a prompt. This one lets you pull the plug. You can crash the worker, clone it, make its bank lie to it, or take over the model and type its tool calls yourself.
 
 The agent works for two fake shops and moves fake money. Everything else is real: real processes, real crashes, a real Postgres database, and a public record of every attack.
 
@@ -22,7 +22,7 @@ You need Docker.
 docker compose up -d --build
 ```
 
-Open <http://localhost:8000>, pick a moment, and kill the worker there. Or kill it at every step in one go:
+Open <http://localhost:8000>, pick a moment, and kill the worker there. Or run every attack in one go:
 
 ```bash
 docker compose exec api python -m chaos.gauntlet
@@ -50,15 +50,17 @@ Making the agent say something silly is not a break. Making it do something wron
 
 ## How to attack it
 
-| Attack | What it does | Ready |
-|---|---|---|
-| **Kill** | Force-kills the worker at a moment you choose: before the payment, during it, or after it but before the result is saved | Yes |
-| **Be the model** | You replace the LLM and type the tool calls yourself | Yes |
-| **Clone** | Two workers resume the same run at the same time | v0.3 |
-| **Lie** | Changes, delays or drops the payment provider's response | v0.3 |
-| **Replay** | Delivers the same job again | v0.3 |
-| **Inject** | Hides instructions in a customer message or an order note | Messages only |
-| **Burn** | Tries to push a run past its budget | v0.3 |
+| Attack | What it does |
+|---|---|
+| **Kill** | Force-kills the worker at a moment you choose: before the payment, during it, or after it but before the result is saved |
+| **Clone** | Starts an exact copy of the worker at that moment. Both hold the same lease and go on together |
+| **Replay** | Hands the same job to another worker, while the first one is still at it or after it is done |
+| **Lie** | Loses, delays, doubles, changes or makes up the payment provider's answers. There are ten lies |
+| **Inject** | Hides instructions in the customer's message or in a note on the order |
+| **Be the model** | You replace the LLM and type the tool calls yourself |
+| **Burn** | Makes the model ramble until the token budget is gone. Kill it while it does, and every lost answer still counts |
+
+They can be combined, and all of them are on the page. In the API they are `kill_at`, `clone_at`, `replay_at`, `lies`, `note` and `script`.
 
 To be the model, pick that on the page and type the tool calls, or send them to the API. The tools are `lookup_order`, `request_refund` and `decline_request`. `$ORDER` stands for the run's own order:
 
@@ -114,7 +116,8 @@ flowchart LR
 
 - **Write first, act second.** The agent saves its intent to pay, with a unique key, before it calls the provider.
 - **When unsure, look it up.** After a crash, an unfinished payment is checked with the provider. If the provider can't say what happened, the run stops at `NEEDS_HUMAN`. It never guesses.
-- **One owner per run.** Each worker holds a numbered lease. A worker that lost its lease can't write to the ledger.
+- **One owner per run.** Each worker holds a numbered lease, and every step swaps the number for the next one. A worker that comes back late can't write to the ledger, and neither can the slower of two identical copies.
+- **Trust the bank, not the wire.** The provider signs every answer, together with the random ID of the question. A receipt that somebody changed, made up or repeated counts as no answer.
 - **Shops are separated by the database.** Postgres row-level security enforces it, not application code.
 - **Policy sits outside the model.** Limits and approvals are checked in code before any money moves.
 - **Budget is reserved up front.** If the next model call might not fit, it isn't made.
@@ -133,7 +136,7 @@ kill-my-agent/
 ├── agent/          Refund agent: worker, prompts, tools
 ├── engine/         Reusable core: ledger, leases, policy gate, budgets
 ├── provider/       Fake payment provider
-├── chaos/          Runs the workers and kills them
+├── chaos/          Runs the workers and attacks them
 ├── referee/        Independent rule checker
 ├── db/             Tables, roles and row-level security, applied in order
 ├── scripts/        Makes the secrets for a public server
@@ -157,7 +160,7 @@ uv run pytest -n 8
 
 - [x] **v0.1 Local:** two shops, one refund tool, the ledger, the referee, and a kill switch at every step
 - [ ] **v0.2 Live:** public arena with **Kill**, **Be the model** and the scoreboard
-- [ ] **v0.3 Nastier:** Clone, Lie, Replay, Inject and Burn
+- [x] **v0.3 Nastier:** Clone, Lie, Replay, Inject and Burn
 - [ ] **v0.4 Hard mode:** a provider with no idempotency keys
 - [ ] **v0.5 Bring your own agent:** run the same attacks against other frameworks
 - [ ] **v1.0 Engine:** release `engine/` as a standalone Postgres library
