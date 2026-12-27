@@ -47,6 +47,19 @@ def test_only_waiting_for_the_model_buys_more_time(provider, monkeypatch, point,
     assert given == [2, patience]
 
 
+@pytest.mark.parametrize("breaks", ["process", "record"])
+def test_a_clone_that_fails_to_start_gives_its_place_back(provider, monkeypatch, breaks):
+    def fail(*_, **__):
+        raise OSError
+
+    monkeypatch.setattr(supervisor, "WorkerProcess" if breaks == "process" else "record", fail)
+    for _ in range(5):
+        with pytest.raises(OSError):
+            supervisor.start_twin(None, dsn("chaos"), {}, "run_x", "claimed", 1)
+    assert supervisor.twin_places.acquire(blocking=False)
+    supervisor.twin_places.release()
+
+
 def test_a_frozen_worker_is_replaced_and_its_run_finishes(provider, monkeypatch):
     """Freezes the only worker there is, so nothing but a replacement can finish the run."""
     import threading

@@ -13,7 +13,9 @@ import pytest
 
 from agent import http
 from agent.config import Config
+from agent.payments import PaymentProvider
 from agent.worker import Worker
+from chaos.liar import Liar
 from tests.conftest import broken_rules, drain, of, running_supervisor, submit, wait_for
 
 
@@ -167,6 +169,15 @@ def receipt(method, body):
 def test_a_perfect_receipt_counts_only_if_the_provider_signed_it(provider, secret, status):
     with fake_server(receipt, secret) as url:
         assert run_with(provider_url=url)["status"] == status
+
+
+def test_an_agent_that_believes_every_answer_can_be_robbed(provider, monkeypatch):
+    """If this ever stops breaking rules, the signature isn't what protects the real one."""
+    lies = iter(["forged_receipt"])
+    monkeypatch.setattr(PaymentProvider, "_is_genuine", lambda *_: True)
+    run = run_with(provider_url=Liar(provider, lambda _: next(lies, None)).start())
+    assert (run["status"], run["payouts"]) == ("PAID", 0)
+    assert broken_rules(run["id"]) == {3, 7}
 
 
 def test_a_provider_that_is_down_ends_with_a_person(provider):

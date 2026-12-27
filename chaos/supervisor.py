@@ -31,8 +31,9 @@ log = logging.getLogger("supervisor")
 # The database gets as long to answer a question.
 QUIET_SECONDS = float(os.environ.get("KMA_QUIET_SECONDS", "30"))
 MODEL_SECONDS = float(os.environ.get("KMA_MODEL_TIMEOUT", Config.model_timeout))
-# How long a worker is held while another one takes its job, or its twin starts.
-HANDOVER_SECONDS = 3
+# How long a worker is held while another one takes its job, or its twin starts. Somebody who is free
+# takes it at once, and if nobody is, every second here is one that the others wait for.
+HANDOVER_SECONDS = 1
 TWIN_SECONDS = 10
 # Every twin is a process of its own, and the memory for them has a limit.
 twin_places = threading.BoundedSemaphore(3)
@@ -143,16 +144,24 @@ def hand_out_again(conn: psycopg.Connection, run_id: str) -> None:
 
 
 def start_twin(conn: psycopg.Connection, dsn: str, env: dict, run_id: str, point: str, epoch: int) -> bool:
-    """Start a second worker with the same lease number, ready to go on at the same moment as the first."""
-    if not twin_places.acquire(timeout=HANDOVER_SECONDS):
+    """Start a second worker with the same lease number, ready to go on at the same moment as the first.
+
+    Without a free place it doesn't wait for one. Otherwise a few runs full of clones could hold up everybody.
+    """
+    if not twin_places.acquire(blocking=False):
         return False
-    twin = WorkerProcess(env={**env, "KMA_TWIN_OF": f"{run_id} {epoch}"})
-    if twin.next_checkpoint(TWIN_SECONDS) is None:
-        twin.kill()
+    twin = None
+    try:
+        twin = WorkerProcess(env={**env, "KMA_TWIN_OF": f"{run_id} {epoch}"})
+        if twin.next_checkpoint(TWIN_SECONDS) is None:
+            raise RuntimeError("the twin died before it started")
+        record(conn, run_id, "clone", point, twin.pid)
+        threading.Thread(target=follow_twin, args=(dsn, env, twin)).start()
+    except BaseException:
+        if twin:
+            twin.kill()
         twin_places.release()
-        return False
-    record(conn, run_id, "clone", point, twin.pid)
-    threading.Thread(target=follow_twin, args=(dsn, env, twin)).start()
+        raise
     return True
 
 

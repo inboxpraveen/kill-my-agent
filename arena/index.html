@@ -321,7 +321,7 @@ function readCalls() {
 }
 
 $("tools").append(...Object.keys(EXAMPLES).map((name) => { const o = el("option"); o.value = name; return o; }));
-["lookup_order", "request_refund"].forEach(addCall);
+["lookup_order", "request_refund"].forEach((name) => addCall(name));
 $("add").onclick = () => addCall("request_refund");
 $("burn").onclick = () => {
   $("calls").replaceChildren();

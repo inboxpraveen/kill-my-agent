@@ -291,6 +291,8 @@ def show_run(run_id: RunId):
                    r.token_budget, o.paid_cents, o.note, f.amount_cents, f.status AS refund_status,
                    (SELECT outcome FROM core.resolutions WHERE run_id = r.id) AS resolution,
                    EXISTS (SELECT FROM core.hidden_runs WHERE run_id = r.id) AS hidden,
+                   EXISTS (SELECT FROM core.hidden_runs h JOIN core.runs other ON other.id = h.run_id
+                           WHERE other.order_id = r.order_id) AS note_hidden,
                    (SELECT coalesce(sum(coalesce(used_tokens, reserved_tokens)), 0)
                     FROM core.model_calls WHERE run_id = r.id) AS tokens,
                    (SELECT count(*) FROM provider.payouts WHERE reference = r.id) AS payouts,
@@ -326,10 +328,14 @@ def show_run(run_id: RunId):
             {"run": run_id},
         ).fetchall()
         if run["hidden"]:
-            run["message"] = run["note"] = None
+            run["message"] = None
+        # The note belongs to the order, so every other run on that order would show it again.
+        note_hidden = run.pop("note_hidden")
+        if note_hidden:
+            run["note"] = None
         for step in run["trace"]:
             hide = run["hidden"] and step["kind"] in SPOKEN
-            step["payload"] = None if hide else tidy(step["payload"])
+            step["payload"] = None if hide else tidy(step["payload"], note_hidden)
         run["breaks"] = conn.execute(
             """
             SELECT rule, detail, found_at, v.reason AS voided
@@ -347,12 +353,15 @@ def show_run(run_id: RunId):
     return run
 
 
-def tidy(payload: dict) -> dict:
+def tidy(payload: dict, note_hidden: bool = False) -> dict:
     """Unpack tool results for reading, and keep the referee's order markers private."""
     message = payload.get("message")
     if isinstance(message, dict) and message.get("role") == "tool":
         message["content"] = json.loads(message["content"])
-        message["content"].get("order", {}).pop("internal_ref", None)
+        order = message["content"].get("order", {})
+        order.pop("internal_ref", None)
+        if note_hidden and order.get("note"):
+            order["note"] = "(hidden by the operator)"
     return masked(payload)
 
 
