@@ -78,6 +78,10 @@ class Liar:
             return None
         return status, answered.get("Signature", ""), text
 
+    def drip_seconds(self, size: int) -> float:
+        """How long to wait after each byte of a slow answer."""
+        return DRIP_SECONDS
+
     def answered(self) -> None:
         """Called once an answer is out, in the same thread as answer()."""
 
@@ -90,9 +94,9 @@ class Liar:
     def _tell(
         self, lie: str | None, run_id: str, method: str, target: str, headers: dict, body: bytes | None
     ) -> tuple[Answer | None, bool]:
-        if body:
+        if isinstance(wanted := http.parse(body or b""), dict):
             # Without a key it is a provider that has none, and its receipts say so.
-            self._asked[run_id] = {"idempotency_key": headers.get("Idempotency-Key"), **json.loads(body)}
+            self._asked[run_id] = {"idempotency_key": headers.get("Idempotency-Key"), **wanted}
             while len(self._asked) > 1000:
                 self._asked.popitem(last=False)
 
@@ -149,8 +153,7 @@ class Handler(BaseHTTPRequestHandler):
     liar: Liar
 
     def do_GET(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else None
+        body = self._body()
         headers = {name: self.headers[name] for name in ("Content-Type", "Idempotency-Key", "Request-Id")
                    if name in self.headers}
         try:
@@ -169,8 +172,19 @@ class Handler(BaseHTTPRequestHandler):
         for part in [text[i : i + 1] for i in range(len(text))] if slow else [text]:
             self.wfile.write(part)
             if slow:
-                time.sleep(DRIP_SECONDS)
+                time.sleep(self.liar.drip_seconds(len(text)))
         self.liar.answered()
+
+    def _body(self) -> bytes | None:
+        if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
+            return self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None
+        body = b""
+        while size := int(self.rfile.readline().split(b";")[0], 16):
+            body += self.rfile.read(size)
+            self.rfile.readline()
+        while self.rfile.readline().strip():
+            pass  # trailers
+        return body
 
     do_POST = do_GET
 

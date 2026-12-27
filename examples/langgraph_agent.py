@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sqlite3
+import threading
 import urllib.request
 import uuid
 from pathlib import Path
@@ -61,8 +62,13 @@ def pay(state: Refund) -> Refund:
         os.environ["KMA_PROVIDER_URL"] + "/payouts", json.dumps(body).encode(),
         {"Content-Type": "application/json", "Idempotency-Key": key},
     )
+    # The timeout below starts again with every byte. This one doesn't. It crashes, and the next start carries on.
+    limit = threading.Timer(5, os._exit, [1])
+    limit.start()
     with urllib.request.urlopen(request, timeout=5) as answer:
-        return {"payout": json.load(answer)["payout"]["id"]}
+        payout = json.load(answer)["payout"]
+    limit.cancel()
+    return {"payout": payout["id"]}
 
 
 builder = StateGraph(Refund)

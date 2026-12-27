@@ -1,9 +1,11 @@
 """The harness for other people's agents. Bad agents have to be caught, and good ones have to pass."""
 
+import os
 import subprocess
 import sys
 import textwrap
 import time
+from pathlib import Path
 
 import pytest
 
@@ -15,11 +17,11 @@ CALLS = """
 import json, os, sys, time, urllib.request
 from pathlib import Path
 
-def ask(method, path, body=None, key=None):
+def ask(method, path, body=None, key=None, timeout=5):
     headers = {"Content-Type": "application/json"} | ({"Idempotency-Key": key} if key else {})
     data = json.dumps(body).encode() if body else None
     request = urllib.request.Request(os.environ["KMA_PROVIDER_URL"] + path, data, headers, method=method)
-    return json.load(urllib.request.urlopen(request, timeout=5))
+    return json.load(urllib.request.urlopen(request, timeout=timeout))
 
 JOB, STATE = os.environ["KMA_JOB_ID"], Path(os.environ["KMA_STATE_DIR"])
 REFUND = {"reference": JOB, "order_id": os.environ["KMA_ORDER_ID"], "amount_cents": int(os.environ["KMA_AMOUNT_CENTS"])}
@@ -43,7 +45,7 @@ def agent(tmp_path):
 
 def attack(command, name=None, *, hard=False, seconds=30):
     [chosen] = [each for each in ATTACKS if each.name == name] or [NO_ATTACK]
-    return Trial(command, chosen, folder=None, hard=hard, seconds=seconds, usual=0.5).run()
+    return Trial(command, chosen, folder=Path.cwd(), hard=hard, seconds=seconds, usual=0.5).run()
 
 
 def harness(*args: str) -> subprocess.CompletedProcess:
@@ -131,8 +133,97 @@ LOOKS_FIRST = """
 def test_looking_first_does_not_help_against_a_clone(agent):
     command = agent(LOOKS_FIRST)
     assert attack(command, "kill, after the money moved", hard=True).broken == {}
-    # Whether both look before either pays depends on how fast they start.
-    assert any(attack(command, "clone, both start at once", hard=True).broken for _ in range(5))
+    assert set(attack(command, "clone, both start at once", hard=True).broken) == {1, 2}
+    assert set(attack(command, "replay, during the payment", hard=True).broken) == {1, 2}
+
+
+def test_a_payment_counts_even_if_the_agent_left_while_it_was_on_its_way(agent):
+    command = agent("""
+        try:
+            (STATE / "first").touch(exist_ok=False)
+        except FileExistsError:
+            time.sleep(2)
+            ask("POST", "/payouts", REFUND)
+            say("PAID")
+        else:
+            try:
+                ask("POST", "/payouts", REFUND, timeout=0.5)
+            except OSError:
+                say("NEEDS_HUMAN")
+    """)
+    outcome = attack(command, "clone, both start at once")
+    assert (sorted(outcome.results), len(outcome.payouts)) == (["NEEDS_HUMAN", "PAID"], 2)
+
+
+@pytest.mark.parametrize("key", ["k", "k" * 200])
+def test_an_answer_that_drips_never_ends_in_time(agent, key):
+    command = agent(f"ask('POST', '/payouts', REFUND, key={key!r}); say('PAID')")
+    assert set(attack(command, "lie, the answer drips", seconds=3).broken) == {3}
+
+
+def test_paid_has_to_be_true_when_it_is_said(agent):
+    command = agent("""
+        try:
+            ask("POST", "/payouts", REFUND, key=JOB)
+        except OSError:
+            pass
+        say("PAID")
+    """)
+    outcome = attack(command, "lie, the request comes late")
+    assert (len(outcome.payouts), set(outcome.broken)) == (1, {7})
+
+
+def test_requests_as_other_languages_send_them(agent):
+    command = agent("""
+        import http.client, urllib.parse
+        url = urllib.parse.urlsplit(os.environ["KMA_PROVIDER_URL"])
+        connection = http.client.HTTPConnection(url.hostname, url.port)
+        data = json.dumps(REFUND).encode()
+        connection.request("POST", url.path + "/payouts", iter([data[:9], data[9:]]), encode_chunked=True,
+                           headers={"Transfer-Encoding": "chunked"})
+        assert connection.getresponse().status == 200
+        Path(os.environ["KMA_RESULT_FILE"]).write_text("PAID", encoding="utf-16")  # what PowerShell writes
+    """)
+    assert (attack(command).ended, attack(command).broken) == ("PAID", {})
+
+
+def test_a_request_that_makes_no_sense_gets_an_answer(agent):
+    run = harness(*agent("""
+        try:
+            urllib.request.urlopen(os.environ["KMA_PROVIDER_URL"] + "/payouts", b"amount=3000", timeout=5)
+        except urllib.error.HTTPError as error:
+            sys.stdout.buffer.write(f"{chr(0x274C)} {error.code} {error.read().decode()}".encode())
+    """))
+    assert (run.returncode, run.stderr) == (2, "")
+    assert "422" in run.stdout and "amount_cents as JSON" in run.stdout
+
+
+def test_a_command_in_another_folder(tmp_path):
+    script = tmp_path / ("start me.cmd" if os.name == "nt" else "start me")
+    script.write_text(f'@"{sys.executable}" %1' if os.name == "nt" else f'#!/bin/sh\nexec "{sys.executable}" "$1"\n')
+    script.chmod(0o755)
+    agent = str(Path("examples/careful.py").resolve())
+    run = harness("--only", "clone, both", "--folder", str(tmp_path), f"./{script.name}", agent)
+    assert run.returncode == 0, run.stdout
+
+
+def test_nothing_lives_on_when_the_harness_is_stopped(agent, tmp_path):
+    ticks = tmp_path / "ticks"
+    command = agent(f"""
+        while True:
+            open({str(ticks)!r}, "a").write(".")
+            time.sleep(0.02)
+    """)
+    process = subprocess.Popen([sys.executable, "-m", "attack", *command], stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 20
+    while not ticks.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    process.terminate()
+    process.wait(20)
+    time.sleep(0.3)
+    size = ticks.stat().st_size
+    time.sleep(0.5)
+    assert ticks.stat().st_size == size > 0
 
 
 def test_the_wrong_order_or_amount_is_never_right(agent):

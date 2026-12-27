@@ -33,7 +33,7 @@ QUIET_SECONDS = float(os.environ.get("KMA_QUIET_SECONDS", "30"))
 MODEL_SECONDS = float(os.environ.get("KMA_MODEL_TIMEOUT", Config.model_timeout))
 # How long a worker is held while another one takes its job, or its twin starts. Somebody who is free
 # takes it at once, and if nobody is, every second here is one that the others wait for.
-HANDOVER_SECONDS = 1
+HANDOVER_SECONDS = float(os.environ.get("KMA_HANDOVER_SECONDS", "1"))
 TWIN_SECONDS = 10
 # Every twin is a process of its own, and the memory for them has a limit.
 twin_places = threading.BoundedSemaphore(3)

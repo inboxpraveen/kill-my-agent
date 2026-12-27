@@ -28,7 +28,8 @@ def dsn(login: str) -> str:
 for login in ("worker", "api", "provider", "chaos", "referee"):
     os.environ[f"KMA_{login.upper()}_DSN"] = dsn(login)
 os.environ.update(
-    KMA_LEASE_SECONDS="1", KMA_PROVIDER_TIMEOUT="1", KMA_MODEL_URL="", KMA_PROVIDER_SECRET="test", KMA_LATE_SECONDS="2"
+    KMA_LEASE_SECONDS="1", KMA_PROVIDER_TIMEOUT="1", KMA_MODEL_URL="", KMA_PROVIDER_SECRET="test", KMA_LATE_SECONDS="2",
+    KMA_HANDOVER_SECONDS="10",  # until a second worker has started, on a busy machine
 )
 
 from agent.config import Config

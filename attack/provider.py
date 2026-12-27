@@ -8,6 +8,7 @@ import hmac
 import json
 import secrets
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from agent import http
@@ -20,6 +21,7 @@ class Provider:
         self._has_keys = has_keys
         self._lock = threading.Lock()
         self.payouts = []
+        self.paid_at = []  # when, for each of them
 
     def answer(self, method: str, target: str, headers: dict, body: bytes | None) -> Answer:
         url = urlsplit(target)
@@ -47,6 +49,7 @@ class Provider:
             earlier = [payout for payout in self.payouts if key and payout["idempotency_key"] == key]
             if not earlier:
                 self.payouts.append({"id": f"po_{secrets.token_hex(8)}", "idempotency_key": key, **wanted})
+                self.paid_at.append(time.time())
                 return 200, {"payout": self.payouts[-1]}
         if any(earlier[0][name] != value for name, value in wanted.items()):
             return 409, {"detail": "This key was already used for a different payout."}
